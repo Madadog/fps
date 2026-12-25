@@ -1,7 +1,7 @@
 //! Vehicles: a motorcycle, a sedan, a jeep, a helicopter, the arthropod (a
-//! walker on six legs) and a skateboard. Some are parked near the start of
-//! open-air worlds (not the arthropod; the skateboard only in a skate
-//! park), and the spawn menu puts down more.
+//! walker on six legs), a skateboard and a tank. Some are parked near the
+//! start of open-air worlds (not the arthropod or the tank; the skateboard
+//! only in a skate park), and the spawn menu puts down more.
 //! E gets in (stood by one of its sides: not over its nose or its
 //! tail) and out, by the door on that side ([`Boarding`]): the body goes to
 //! stand by it, clear of its swing as it opens, steps round into the
@@ -17,9 +17,10 @@
 //! stood over it, as high as its seat, they get straight down onto it.
 //! Parked, it leans over onto its side stand; on it, the rider lifts it
 //! off (they get on it leaning, and off it upright, the stand going down
-//! after).
+//! after). The tank's climbed onto by either side and got into through the
+//! hatch in the top of its turret, which opens for them and shuts after.
 //!
-//! All but the arthropod have seats besides the driver's ([`Kind::seats`]):
+//! Some have seats besides the driver's ([`Kind::seats`]):
 //! the sedan and the jeep one beside the driver and two behind (the
 //! sedan's, on a low bench between its back wheels' arches, by its back
 //! doors; the jeep's, open over its bench, climbed into over the side from
@@ -129,6 +130,21 @@
 //! it is thrown off the same way. Worn out (shot, say), it doesn't smoke,
 //! burn or blow up: it breaks in pieces.
 //!
+//! The tank goes on tracks ([`Kind::tracked`]): five wheels a side, held up
+//! and pushed along as any others are, but going round together, a side at a
+//! time, and gripping harder than tyres do. None of them steers: A and D run
+//! one track against the other, so that all of them mean to go round with it
+//! as well as on ([`Vehicle::drive`]), and it turns where it stands as it
+//! does going, the same way round ahead or back. It pulls away heavily and
+//! goes no faster than a run, but on a slope its low gear has all it takes
+//! to haul it up, out of the craters it makes too; it weighs nine times
+//! what the sedan does, and shoves cars out of its way. Its driver sits up in its
+//! turret, looking round as they like (the view doesn't turn with the
+//! hull), the turret coming round after them ([`gunnery`]): left click fires
+//! its cannon, space the machine gun beside it. It takes several times the
+//! beating a car does. Its tracks are drawn link by link, laid round its
+//! wheels as those rise and fall and turn ([`tank::belts`]), only as they do.
+//!
 //! Walkers drive them too, if the settings say so
 //! ([`crate::enemies::EnemySettings::drive`]): one that means to get into
 //! one free near it ([`Car`]) goes to it, and gets in by its side as the
@@ -147,7 +163,7 @@
 //! be, fast, on past and round again; the helicopter spun up, up over the
 //! ground (higher over what's ahead), there and down well short of it; the
 //! arthropod turned to it and walked there, standing off from someone
-//! it's after with its guns at them ([`gunnery`]). Its engine's heard from
+//! it's after with its guns at them ([`gunnery`]), as the tank does. Its engine's heard from
 //! where it is ([`crate::sfx::engines`]). To get out, it stops (the
 //! helicopter lands, the arthropod lets itself down) and goes out by the
 //! door; a wreck throws everyone out. Whoever it runs into, it hurts; into
@@ -214,7 +230,7 @@
 //! green on its stabiliser's tips and white on its tail; its panel lights
 //! up with someone in it, and its beacons (on top and under its belly)
 //! flash while it runs, its lights on or not. J sounds the horn of
-//! anything on wheels: wildlife in earshot takes fright. The exhausts (the
+//! anything on wheels (or tracks): wildlife in earshot takes fright. The exhausts (the
 //! helicopter's too, out of its cowling) puff as they tick over and pull
 //! away, and the cars' aerials (on the sedan's roof, on a spring at the
 //! jeep's back corner) whip as they speed up and slow.
@@ -242,7 +258,9 @@
 //! stub out from its side, a thigh and a shin bent at the knee to reach
 //! its foot. It's painted as a car is, over plain dark parts and steel
 //! legs; one in a hundred is as it was first drawn (teal, a lime belly,
-//! lavender inside, pink legs and brass turrets).
+//! lavender inside, pink legs and brass turrets). The tank's turret, with
+//! its gun and its hatch on it, turns on its ring, and is thrown off it whole
+//! as it blows up ([`mod@tank`]).
 
 use std::f32::consts::{FRAC_PI_2, FRAC_PI_3, FRAC_PI_6, PI, TAU};
 use std::sync::{Arc, OnceLock};
@@ -259,6 +277,7 @@ use crate::spawn::{LIFT, LIFT_STEP};
 use crate::props::{PhysicsSet, Props, Splinter};
 use crate::effects::{Burst, Debris, Effects, Gibs, Struck};
 use crate::enemies::{Creature, Hitbox, Side, Who};
+use crate::explosives::ShellKind;
 use crate::maze::Rng;
 use crate::models::{HIPS, Shape, srgb};
 use crate::physics::{self, Physics};
@@ -269,7 +288,9 @@ use crate::sfx::{Cry, Sfx, Sound};
 use crate::{CurrentWorld, GameState, Level, MainCamera, MazeEntity, PlayerSettings};
 
 mod shapes;
+mod tank;
 use self::shapes::*;
+use self::tank::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
@@ -279,13 +300,17 @@ pub enum Kind {
     Helicopter,
     Arthropod,
     Skateboard,
+    Tank,
 }
 
+/// How many kinds there are.
+const KINDS: usize = Kind::ALL.len();
+
 impl Kind {
-    pub const ALL: [Kind; 6] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod, Kind::Skateboard];
+    pub const ALL: [Kind; 7] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod, Kind::Skateboard, Kind::Tank];
     /// Those parked near the start of a new open-air world (not the
-    /// arthropod: it's only had from the spawn menu; nor the skateboard,
-    /// but in a skate park).
+    /// arthropod or the tank: they're only had from the spawn menu; nor the
+    /// skateboard, but in a skate park).
     pub const PARKED: [Kind; 4] = [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter];
 
     /// Those parked near the start of a new open-air world of `world`'s
@@ -304,6 +329,7 @@ impl Kind {
             Kind::Helicopter => "Helicopter",
             Kind::Arthropod => "Arthropod",
             Kind::Skateboard => "Skateboard",
+            Kind::Tank => "Tank",
         }
     }
 
@@ -319,6 +345,7 @@ impl Kind {
             Kind::Helicopter => 380.0,
             Kind::Arthropod => 520.0,
             Kind::Skateboard => 60.0,
+            Kind::Tank => 2000.0,
         }
     }
 
@@ -327,6 +354,7 @@ impl Kind {
         match self {
             Kind::Motorcycle => 1.4,
             Kind::Jeep => 0.8,
+            Kind::Tank => 0.6,
             _ => 1.0,
         }
     }
@@ -339,6 +367,7 @@ impl Kind {
             Kind::Helicopter => 0.6,
             Kind::Arthropod => 0.45,
             Kind::Skateboard => 0.0,
+            Kind::Tank => 0.9,
         }
     }
 
@@ -381,6 +410,7 @@ impl Kind {
             Kind::Helicopter => Vec3::new(0.0, 2.05, 0.8),
             Kind::Arthropod => Vec3::new(0.0, 0.75, 0.82),
             Kind::Skateboard => Vec3::new(0.0, DECK.0, 0.0),
+            Kind::Tank => Vec3::new(0.0, 1.5, 1.6),
         }
     }
 
@@ -394,6 +424,7 @@ impl Kind {
             Kind::Helicopter => Some(HELI_EXHAUST),
             Kind::Arthropod => Some(PIPES[1].1),
             Kind::Skateboard => None,
+            Kind::Tank => Some(TANK_PIPES[1].1),
         }
     }
 
@@ -416,12 +447,25 @@ impl Kind {
             Kind::Helicopter => &HELICOPTER,
             Kind::Arthropod => &ARTHROPOD,
             Kind::Skateboard => &SKATEBOARD,
+            Kind::Tank => &TANK,
         }
     }
 
     /// Whether it walks (the arthropod) rather than rolls or flies.
     pub fn walks(self) -> bool {
         self == Kind::Arthropod
+    }
+
+    /// Whether it goes on tracks (the tank): its wheels run in them, a side
+    /// at a time, and it's turned by driving one against the other.
+    pub fn tracked(self) -> bool {
+        self == Kind::Tank
+    }
+
+    /// Whether it has guns of its own, worked from the driver's seat
+    /// ([`gunnery`]): the arthropod's and the tank's.
+    pub fn armed(self) -> bool {
+        self.walks() || self.tracked()
     }
 
     /// Its seats, the driver's first ([`Place`]).
@@ -437,6 +481,7 @@ impl Kind {
             (Kind::Motorcycle, _) => (0.5, 0.3, 0.5),
             (Kind::Arthropod, _) => (0.5, 0.03, 0.1),
             (Kind::Skateboard, _) => (0.3, 0.2, 0.25),
+            (Kind::Tank, _) => (0.25, 0.04, 0.15),
             _ => (0.5, 0.06, 0.4),
         }
     }
@@ -449,6 +494,7 @@ impl Kind {
             Kind::Helicopter => &HELICOPTER_SEATS,
             Kind::Arthropod => &ARTHROPOD_SEATS,
             Kind::Skateboard => &SKATEBOARD_SEATS,
+            Kind::Tank => &TANK_SEATS,
         }
     }
 }
@@ -947,6 +993,62 @@ const SKATEBOARD: Spec = Spec {
 };
 
 const SKATEBOARD_SEATS: [Place; 1] = [Place { turned: SIDEWAYS, ..Place::driver(&SKATEBOARD, "deck") }];
+
+/// The most wheels any kind has: the tank's road wheels, five a side.
+pub const WHEELS: usize = 10;
+
+const TANK: Spec = Spec {
+    // The hull over its tracks, from guard to guard; its belly, between
+    // them and short of either end, so that the wheels under its nose get to
+    // a bank before it does; and the turret (as it is facing ahead).
+    boxes: &[
+        Solid::level(Vec3::new(0.0, 1.1, 0.0), Vec3::new(1.3, 0.3, 2.45)),
+        Solid::level(Vec3::new(0.0, 0.8, 0.0), Vec3::new(1.25, 0.25, 1.75)),
+        Solid::level(Vec3::new(0.0, 1.73, 0.15), Vec3::new(0.74, 0.33, 0.9)),
+    ],
+    under: &[],
+    com: Vec3::new(0.0, 0.75, 0.0),
+    wheels: &[
+        (-1.08, -1.8), (1.08, -1.8), (-1.08, -0.9), (1.08, -0.9), (-1.08, 0.0), (1.08, 0.0), (-1.08, 0.9), (1.08, 0.9), (-1.08, 1.8), (1.08, 1.8),
+    ],
+    wheel: (0.36, 0.4),
+    driven: &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9],
+    top: 10.5,
+    reverse: 4.5,
+    // (First gear's for hauling it up out of a crater: on the level it
+    // pulls away no harder than [`TRACKS`] says.)
+    accel: 21.0,
+    brake: 9.0,
+    gears: &[2.6, 4.6, 7.4, 11.5],
+    shift: 0.0,
+    steer: 0.0,
+    // (Sat in the middle of the turret, up behind the gun, the eyes just
+    // under the hatch: high enough over the gun's mount to see what it's
+    // pointed at, as far down as it goes.)
+    hips: Vec3::new(0.0, 1.18, 0.12),
+    eye: Vec3::new(0.0, 1.92, -0.02),
+    grips: [Vec3::new(-0.2, 1.38, -0.2), Vec3::new(0.2, 1.38, -0.2)],
+    feet: [Vec3::new(-0.14, 0.86, -0.3), Vec3::new(0.14, 0.86, -0.3)],
+    lean: 0.15,
+    floor: 0.78,
+    stick: (Vec3::ZERO, Vec3::ZERO),
+    lever: Vec3::ZERO,
+    camera: (3.1, 9.0),
+    leans: false,
+    weight: 9.0,
+    reach: (0.85, 0.4, 0.75),
+    pushed: false,
+};
+
+const TANK_SEATS: [Place; 1] = [Place::driver(&TANK, "seat")];
+
+/// The tank's tracks: how fast they turn it on the spot (rad/s), and at
+/// what speed (m/s) half as fast; how quickly that comes on (1/s, of the
+/// whole); how hard they pull it away, besides what a slope takes (m/s²);
+/// how they hold, along them and across, as a share of the weight on them
+/// ([`HOLD`]: links dig in where a tyre slips); and how fast they bring it
+/// to a stand once they're not driven (m/s²).
+const TRACKS: (f32, f32, f32, f32, f32, f32) = (1.0, 9.0, 2.5, 5.0, 1.3, 3.5);
 /// How much of the way round they're turned from it someone turned in a
 /// seat ([`Place::turned`]) turns their head back to look ahead.
 const LOOK_ROUND: f32 = 0.8;
@@ -1199,7 +1301,7 @@ pub struct Vehicle {
     /// Asleep in the simulation: how far under each wheel's mount what it
     /// stood on was when that was last looked at (m; with nothing in reach,
     /// no end), and how long since (s).
-    rested: Option<([f32; 4], f32)>,
+    rested: Option<([f32; WHEELS], f32)>,
     /// At least half its wheels on something, or the helicopter on its skids.
     pub grounded: bool,
     /// Steering, eased (-1 to 1); how far each wheel has turned (rad) and
@@ -1207,9 +1309,9 @@ pub struct Vehicle {
     /// it pulls away, locked under the handbrake or hard braking, turning
     /// on freely in the air); how far each is pushed up from resting (m).
     pub steer: f32,
-    pub rolled: [f32; 4],
-    pub spins: [f32; 4],
-    pub travel: [f32; 4],
+    pub rolled: [f32; WHEELS],
+    pub spins: [f32; WHEELS],
+    pub travel: [f32; WHEELS],
     /// The motorcycle leaning into a turn (for show), and how far down its
     /// side stand is (0 up to 1 down, leaning it over onto it: for show
     /// too); the helicopter tilting into its flight (pitch, roll), as it
@@ -1235,8 +1337,9 @@ pub struct Vehicle {
     /// what's under it, m: see [`STANCE`]) and how high it stands now, felt
     /// along its own down (m); the way it faces in its own frame (a yaw
     /// about its own up, its driver's view turning with it: on a wall,
-    /// where a yaw about the world's up means nothing); how its turrets are
-    /// turned (yaw, left positive, and pitch, up positive, in its frame).
+    /// where a yaw about the world's up means nothing); how its turrets (or
+    /// the tank's turret and gun) are turned (yaw, left positive, and pitch,
+    /// up positive, in its frame).
     pub fold: f32,
     pub stance: f32,
     pub height: f32,
@@ -1248,6 +1351,11 @@ pub struct Vehicle {
     /// ([`Vehicle::untilt`]). And how fast it was last turned so (rad/s).
     pub pitch: f32,
     tilting: f32,
+    /// The tank: how far back its gun's still run from its last shot (m),
+    /// and how far open its hatch is (0 to 1: while someone's getting in or
+    /// out).
+    pub recoil: f32,
+    pub hatch: f32,
     /// The arthropod's feet (see [`Foot`]), in the order of [`leg`].
     pub feet: [Foot; 6],
     /// How the driver works the cab's controls (for show).
@@ -1262,7 +1370,7 @@ pub struct Vehicle {
     /// locked under braking, or spinning as it pulls away; the fastest of
     /// them, and each (0 off the ground).
     pub slide: f32,
-    pub skids: [f32; 4],
+    pub skids: [f32; WHEELS],
     /// How deep it's in the water (m; 0: out of it).
     pub wet: f32,
     /// Its body in the simulation, once it's been put there.
@@ -1301,7 +1409,8 @@ pub struct Cab {
     pub collective: f32,
     /// The arthropod's sticks (left, right), how far over each is pushed
     /// (right, and ahead: -1 to 1): the left with how it's asked to walk,
-    /// the right with how it's turning and asked up or down.
+    /// the right with how it's turning and asked up or down. The tank's
+    /// tillers, each ahead or back with the track on its side.
     pub sticks: [Vec2; 2],
 }
 
@@ -1314,6 +1423,9 @@ const COLLECTIVE_UP: f32 = 0.3;
 const CYCLIC_LEAN: f32 = 1.6;
 /// How far the arthropod's sticks lean pushed right over (rad).
 const STICK_LEAN: f32 = 0.35;
+/// How far the tank's gun runs back as it fires (m), and how fast it runs
+/// out again (m/s).
+const RECOIL: (f32, f32) = (0.26, 0.4);
 /// The gear stick's gate: where its knob goes for each gear (first up;
 /// reverse last), across and along (m).
 const GATE: [Vec2; 6] = [
@@ -1449,6 +1561,9 @@ struct Wheel {
     across: Vec3,
     /// How fast the surface there is going, and whose it is if it moves.
     ground: Vec3,
+    /// How fast it'd be going with nothing left for it to hold against: as
+    /// the surface goes; in a track that's turning it, round with that.
+    still: Vec3,
     other: Option<RigidBodyHandle>,
     /// Which it is (of [`Spec::wheels`]).
     index: usize,
@@ -1476,9 +1591,9 @@ impl Vehicle {
             rested: None,
             grounded: false,
             steer: 0.0,
-            rolled: [0.0; 4],
-            spins: [0.0; 4],
-            travel: [0.0; 4],
+            rolled: [0.0; WHEELS],
+            spins: [0.0; WHEELS],
+            travel: [0.0; WHEELS],
             lean: 0.0,
             stand: 0.0,
             tilt: Vec2::ZERO,
@@ -1495,6 +1610,8 @@ impl Vehicle {
             aim: Vec2::ZERO,
             pitch: 0.0,
             tilting: 0.0,
+            recoil: 0.0,
+            hatch: 0.0,
             feet: match kind.walks() {
                 true => std::array::from_fn(|k| {
                     let (_, _, folded) = leg(k);
@@ -1508,7 +1625,7 @@ impl Vehicle {
             shifting: 0.0,
             rev: 0.0,
             slide: 0.0,
-            skids: [0.0; 4],
+            skids: [0.0; WHEELS],
             wet: 0.0,
             body: None,
             knocks: Vec::new(),
@@ -1661,7 +1778,8 @@ impl Vehicle {
     /// going, easing off as it comes round.
     pub fn steer_toward(&self, yaw: f32) -> f32 {
         let off = wrap(yaw - self.yaw());
-        let way = if self.kind != Kind::Helicopter && self.speed() < -0.5 { -1.0 } else { 1.0 };
+        // (On tracks, left's left whichever way it's going.)
+        let way = if self.kind != Kind::Helicopter && !self.kind.tracked() && self.speed() < -0.5 { -1.0 } else { 1.0 };
         (-(off * 2.5 - self.turning * 0.6) * way).clamp(-1.0, 1.0)
     }
 
@@ -1745,6 +1863,14 @@ impl Vehicle {
                 let hand = (driven && (changing || held)) as u8 as f32;
                 cab.hand += (hand - cab.hand) * ease(20.0);
             }
+            // (A tiller for each track, over as far as that track's asked to
+            // run ahead or back.)
+            Kind::Tank => {
+                for (k, side) in [1.0, -1.0].into_iter().enumerate() {
+                    let want = if driven { (c.throttle + side * c.steer).clamp(-1.0, 1.0) } else { 0.0 };
+                    cab.sticks[k] += (Vec2::Y * want - cab.sticks[k]) * ease(10.0);
+                }
+            }
             // (Nothing worked on it but its deck, with the feet.)
             Kind::Skateboard => {}
         }
@@ -1755,7 +1881,8 @@ impl Vehicle {
     /// fork, about its steering head, its levers on the bars (where they're
     /// carried with them: [`Vehicle::carried`]), its swingarm and its side
     /// stand; the pedals, handbrake and gear stick; the helicopter's cyclic,
-    /// with how it tilts, and collective.
+    /// with how it tilts, and collective; the tank's turret on its ring, its
+    /// gun and its hatch on that, the wheels either end of its tracks.
     pub fn control(&self, role: Role) -> Option<(Vec3, Quat)> {
         let s = self.spec();
         let cab = &self.cab;
@@ -1794,20 +1921,47 @@ impl Vehicle {
             Role::Collective => Some((s.lever, Quat::from_rotation_x(COLLECTIVE_UP * cab.collective))),
             Role::Stick(k) => {
                 let lean = cab.sticks[k] * STICK_LEAN;
-                Some((STICKS[k].0, Quat::from_rotation_x(-lean.y) * Quat::from_rotation_z(-lean.x)))
+                let foot = if self.kind.tracked() { TILLERS[k] } else { STICKS[k].0 };
+                Some((foot, Quat::from_rotation_x(-lean.y) * Quat::from_rotation_z(-lean.x)))
             }
-            Role::Turret(k) => Some((TURRETS[k], Quat::from_rotation_y(self.aim.x) * Quat::from_rotation_x(self.aim.y))),
+            Role::Turret(k) => Some((TURRETS[k], self.laid())),
+            Role::Tower => Some((RING, Quat::from_rotation_y(self.aim.x))),
+            Role::Gun | Role::Barrel => Some((TRUNNION, self.laid())),
+            Role::Hatch => Some((LID, Quat::from_rotation_y(self.aim.x) * Quat::from_rotation_x(self.hatch * LID_BACK))),
+            Role::Sprocket(k) => Some((sprocket(k), Quat::from_rotation_x(-self.rolled[MIDDLE + k % 2] * s.wheel.0 / SPROCKET.2))),
             _ => None,
         }
     }
 
+    /// How its guns are turned, in its frame ([`Vehicle::aim`]).
+    fn laid(&self) -> Quat {
+        Quat::from_rotation_y(self.aim.x) * Quat::from_rotation_x(self.aim.y)
+    }
+
+    /// Where the muzzle of its gun `k` is as it's turned now, and which way
+    /// it points: the arthropod's (0 the left turret's, 1 the right's); the
+    /// tank's machine gun (0) and its cannon (1), just out in front of them
+    /// ([`PAST_MUZZLE`]).
+    fn muzzle(&self, k: usize) -> (Vec3, Vec3) {
+        let (role, at) = match self.kind.tracked() {
+            true => (Role::Gun, MUZZLES[k] + Vec3::NEG_Z * PAST_MUZZLE),
+            false => (Role::Turret(k), TURRETS[k] + Vec3::NEG_Z * BARREL),
+        };
+        let rot = self.shown();
+        (self.pos + rot * self.on(role, at), rot * self.laid() * Vec3::NEG_Z)
+    }
+
     /// How far a control's hinge is carried from where it's built (in its
     /// frame): the motorcycle's levers round with its bars, its fork's
-    /// sliders up and down with its front wheel.
+    /// sliders up and down with its front wheel; the tank's gun and hatch
+    /// round with its turret, and its gun back along itself as it recoils.
     fn carried(&self, role: Role) -> Vec3 {
         match role {
             Role::Lever(k) => self.on(Role::Bars, LEVERS[k]) - LEVERS[k],
             Role::Fork => self.hub(0) - AXLE,
+            Role::Gun => self.on(Role::Tower, TRUNNION) - TRUNNION,
+            Role::Barrel => self.carried(Role::Gun) + self.laid() * Vec3::Z * self.recoil,
+            Role::Hatch => self.on(Role::Tower, LID) - LID,
             _ => Vec3::ZERO,
         }
     }
@@ -1855,6 +2009,7 @@ impl Vehicle {
                 ([self.on(Role::Collective, s.grips[0]), self.on(Role::Cyclic, s.grips[1])], feet)
             }
             Kind::Arthropod => ([0, 1].map(|k| self.on(Role::Stick(k), s.grips[k])), s.feet),
+            Kind::Tank => ([0, 1].map(|k| self.on(Role::Stick(k), s.grips[k])), s.feet),
             // (On the skateboard, the arms out and the feet on its deck.)
             Kind::Skateboard => (s.grips, s.feet),
         };
@@ -1884,7 +2039,7 @@ impl Vehicle {
             look: -place.turned * LOOK_ROUND,
             stoop: 0.0,
             framed: walks,
-            armed: walks,
+            armed: self.kind.armed(),
             sway: Vec2::ZERO,
             tilt: self.pitch,
         }
@@ -2081,7 +2236,7 @@ impl Vehicle {
             }
         }
         let (above, below, _) = s.reach;
-        let mut under = [f32::INFINITY; 4];
+        let mut under = [f32::INFINITY; WHEELS];
         for (far, &(x, z)) in under.iter_mut().zip(s.wheels) {
             let found = physics.cast(pos + rot * Vec3::new(x, above, z), rot * Vec3::NEG_Y, above + below, me);
             *far = found.map_or(f32::INFINITY, |(far, ..)| far);
@@ -2186,8 +2341,10 @@ impl Vehicle {
 
     /// The gearbox, left to itself: up a gear near the red line, down one
     /// when the revs would be low in the gear below (sooner when pulling);
-    /// reverse to back up, first again to pull away.
-    fn change_gear(&mut self, c: Controls, vf: f32, h: f32) {
+    /// reverse to back up, first again to pull away. Not up into one that
+    /// won't pull it up a slope as `steep` as it's on (m/s²: 0, for all it
+    /// knows of that).
+    fn change_gear(&mut self, c: Controls, vf: f32, steep: f32, h: f32) {
         let s = self.spec();
         self.shifting = (self.shifting - h).max(0.0);
         if c.throttle < 0.0 && vf < 0.3 {
@@ -2206,7 +2363,7 @@ impl Vehicle {
         let (gear, speed) = (self.gear as usize, vf.abs());
         let up = CHANGE_UP * if c.boost { BOOST.1 } else { 1.0 };
         let down = if c.throttle > 0.0 { CHANGE_DOWN.0 } else { CHANGE_DOWN.1 };
-        if gear < s.gears.len() && c.throttle > 0.0 && speed > up * s.gears[gear - 1] {
+        if gear < s.gears.len() && c.throttle > 0.0 && speed > up * s.gears[gear - 1] && (steep <= 0.0 || 0.85 * s.pull(gear + 1) > steep) {
             (self.gear, self.shifting) = (self.gear + 1, s.shift);
         } else if gear > 1 && speed < down * s.gears[gear - 2] {
             (self.gear, self.shifting) = (self.gear - 1, s.shift * 0.6);
@@ -2239,14 +2396,22 @@ impl Vehicle {
         let share = mass / n_wheels as f32;
         let (up, fwd) = (f.rot * Vec3::Y, f.rot * Vec3::NEG_Z);
         let handling = c.handling;
+        let tracked = self.kind.tracked();
         // Steering turns the front wheels, less the faster it goes.
-        self.steer = toward(self.steer, c.steer.clamp(-1.0, 1.0), handling.rate * h);
+        let rate = if tracked { TRACKS.2 } else { handling.rate };
+        self.steer = toward(self.steer, c.steer.clamp(-1.0, 1.0), rate * h);
         let vf = f.vel.dot(fwd);
         // (No sharper than the tyres can take it round, about a grip's
         // worth sideways.)
         let base = (s.wheels[0].1 - s.wheels[n_wheels - 1].1).abs().max(0.5);
         let most = (handling.grip * base / (vf * vf).max(1e-3)).atan();
         let angle = (self.steer * s.steer / (1.0 + vf.abs() / handling.fade.max(1.0))).clamp(-most, most);
+        let power = if driven { 1.0 - ((self.wet - FORD.0) / FORD.1).clamp(0.0, 1.0) } else { 0.0 };
+        // On tracks, one's run against the other to turn it: each wheel then
+        // means to go over the ground as it would with the whole of it
+        // turning so about its middle (standing or going, whichever way).
+        let veer = if tracked { -self.steer * power * TRACKS.0 / (1.0 + vf.abs() / TRACKS.1) } else { 0.0 };
+        let com = f.com;
         // What gravity will add in the step (the way down where it is): the
         // tyres hold against that too.
         let fall = f.pull.accel() * h;
@@ -2293,15 +2458,16 @@ impl Vehicle {
             if let Some(o) = other {
                 others.push((o, -j, at));
             }
-            let front = k < n_wheels / 2;
+            let front = k < n_wheels / 2 || tracked;
             let heading = if front { Quat::from_axis_angle(up, -angle) * fwd } else { fwd };
             let along = (heading - normal * heading.dot(normal)).normalize_or(fwd);
             let driven = s.driven.contains(&k);
-            let wheel = Wheel { at, normal, load: push, along, across: along.cross(normal), ground, other, index: k, front, driven };
+            let still = ground + (up * veer).cross(at - com);
+            let wheel = Wheel { at, normal, load: push, along, across: along.cross(normal), ground, still, other, index: k, front, driven };
             touching.push(wheel);
         }
         self.grounded = touching.len() * 2 >= n_wheels;
-        self.skids = [0.0; 4];
+        self.skids = [0.0; WHEELS];
         // A kickflip, on the ground: popped up off it (along its own up),
         // the board to spin under its rider's feet while it's in the air.
         if std::mem::take(&mut self.kick) && self.grounded && self.flip == 0.0 {
@@ -2309,7 +2475,6 @@ impl Vehicle {
             self.flip = 1e-4;
             return;
         }
-        let power = if driven { 1.0 - ((self.wet - FORD.0) / FORD.1).clamp(0.0, 1.0) } else { 0.0 };
         let limit = if c.boost { BOOST.1 } else { 1.0 };
         self.turning = f.ang.dot(up);
         if touching.is_empty() {
@@ -2320,9 +2485,13 @@ impl Vehicle {
             return;
         }
 
-        // The engine, through the gear it's in.
-        self.change_gear(c, vf, h);
+        // The engine, through the gear it's in. (How hard the slope it's on
+        // pulls it ahead, and holds it back the way it's asked to go, m/s²:
+        // on tracks it stays in a gear that'll pull it up that.)
         let throttle = c.throttle.clamp(-1.0, 1.0);
+        let down = if tracked { fall.dot(fwd) / h } else { 0.0 };
+        let steep = (-down * throttle.signum()).max(0.0);
+        self.change_gear(c, vf, steep, h);
         let pulling = (throttle > 0.0 && vf > -0.3) || (throttle < 0.0 && vf < 0.3);
         // How fast it would go at the red line, and so the revs the wheels
         // turn the engine at; pulling away, the clutch slips.
@@ -2341,11 +2510,16 @@ impl Vehicle {
         if !parked {
             if pulling {
                 // (Not while the gears are changing.)
-                let most = if self.gear < 0 { 0.6 * s.accel } else { s.pull(self.gear as usize) };
+                let most = if self.gear < 0 { s.accel * if tracked { 1.0 } else { 0.6 } } else { s.pull(self.gear as usize) };
+                let most = if tracked { most.min(TRACKS.3 + steep) } else { most };
                 let engaged = if self.shifting > 0.0 { 0.0 } else { power * if c.boost { BOOST.0 } else { 1.0 } };
                 engine = most * torque(rev, limit) * throttle * engaged * h;
             } else if throttle != 0.0 {
-                brakes = s.brake * h;
+                brakes = (s.brake + down.abs()) * h;
+            } else if tracked {
+                // (Tracks run on only while they're driven: it comes to a
+                // stand where it's let go, on a slope too.)
+                brakes = (TRACKS.5 + down.abs()) * h;
             } else if self.shifting <= 0.0 && !s.pushed {
                 // Nothing pressed: the engine holds it back, the more the
                 // lower the gear. (Pushed along, it rolls on.)
@@ -2362,15 +2536,14 @@ impl Vehicle {
         }
         // The tyres push along the ground at a point raised towards its
         // middle (see [`ROLL`]).
-        let com = f.com;
         let lift = |at: Vec3| at + up * ((com - at).dot(up) * (1.0 - ROLL));
         let total: f32 = touching.iter().map(|w| w.load).sum::<f32>().max(1.0);
         let pulled: f32 = touching.iter().filter(|w| w.driven).map(|w| w.load).sum();
         let (mut spin, mut asked) = (0.0, 0.0);
         // Each tyre's spinning (as [`Self::slide`] has it), and whether it's
         // locked, sliding along.
-        let mut spun = [0.0f32; 4];
-        let mut locked = [false; 4];
+        let mut spun = [0.0f32; WHEELS];
+        let mut locked = [false; WHEELS];
         let mut push = |f: &mut Motion, w: &Wheel, dir: Vec3, j: f32| {
             let (p, j) = (lift(w.at), dir * j);
             f.push(j, p);
@@ -2378,11 +2551,12 @@ impl Vehicle {
                 others.push((o, -j, p));
             }
         };
+        let hold = if tracked { TRACKS.4 } else { HOLD };
         for w in &touching {
-            let hold = HOLD * w.load * h;
+            let hold = hold * w.load * h;
             let p = lift(w.at);
-            let slip = (f.point_vel(w.at) + fall - w.ground).dot(w.along);
-            let handbrake = c.handbrake && !w.front;
+            let slip = (f.point_vel(w.at) + fall - w.still).dot(w.along);
+            let handbrake = c.handbrake && (!w.front || tracked);
             let j = if parked || handbrake {
                 // Held still, as far as the tyre grips.
                 let most = if parked { hold } else { hold.min(HANDBRAKE * share * h) };
@@ -2412,13 +2586,13 @@ impl Vehicle {
         // Across: each tyre stops its sliding sideways, as far as it grips
         // (the back ones much less with the handbrake on). A couple of
         // rounds, so each sees what the others did.
-        let grip = handling.grip * 1.1 / gee().max(WEIGHTLESS);
+        let grip = if tracked { TRACKS.4 } else { handling.grip * 1.1 / gee().max(WEIGHTLESS) };
         let mut held = vec![0.0f32; touching.len()];
         let mut slide: f32 = 0.0;
         for round in 0..2 {
             for (k, w) in touching.iter().enumerate() {
                 let p = lift(w.at);
-                let slip = (f.point_vel(w.at) + fall - w.ground).dot(w.across);
+                let slip = (f.point_vel(w.at) + fall - w.still).dot(w.across);
                 let m = f.mass_at(w.at, p, w.across);
                 let most = grip * w.load * h * if c.handbrake && !w.front { HANDBRAKE_GRIP } else { 1.0 };
                 let total = (held[k] - slip * m).clamp(-most, most);
@@ -2426,9 +2600,9 @@ impl Vehicle {
                 held[k] = total;
                 push(f, w, w.across, j);
                 if round == 1 {
-                    let left = (f.point_vel(w.at) + fall - w.ground).dot(w.across);
+                    let left = (f.point_vel(w.at) + fall - w.still).dot(w.across);
                     slide = slide.max(left.abs());
-                    let along = if locked[w.index] { (f.point_vel(w.at) + fall - w.ground).dot(w.along).abs() } else { 0.0 };
+                    let along = if locked[w.index] { (f.point_vel(w.at) + fall - w.still).dot(w.along).abs() } else { 0.0 };
                     self.skids[w.index] = left.abs().max(along).max(spun[w.index]);
                 }
             }
@@ -2438,7 +2612,7 @@ impl Vehicle {
         self.slide = slide.max(spin * 0.4).max(self.skids.iter().copied().fold(0.0, f32::max));
         // Each wheel on the ground turns as fast as it rolls over it (the
         // ones the engine's spinning, faster; locked ones not at all).
-        let rolling: Vec<(usize, f32)> = touching
+        let mut rolling: Vec<(usize, f32)> = touching
             .iter()
             .map(|w| {
                 let over = (f.point_vel(w.at) - w.ground).dot(w.along);
@@ -2446,6 +2620,14 @@ impl Vehicle {
                 (w.index, if locked[w.index] { 0.0 } else { (over + spun) / s.wheel.0 })
             })
             .collect();
+        // (Those in a track go round together, as it runs.)
+        if tracked {
+            let run = [0, 1].map(|side| {
+                let (sum, n) = rolling.iter().filter(|(k, _)| k % 2 == side).fold((0.0, 0), |(sum, n), (_, rate)| (sum + rate, n + 1));
+                (n > 0).then(|| sum / n as f32)
+            });
+            rolling = (0..n_wheels).filter_map(|k| run[k % 2].map(|rate| (k, rate))).collect();
+        }
         self.roll_wheels(&rolling, c, power, h);
         self.turning = f.ang.dot(up);
         if s.leans {
@@ -2497,12 +2679,12 @@ impl Vehicle {
         let throttle = c.throttle.clamp(-1.0, 1.0);
         let reversing = self.gear < 0;
         let span = if reversing { s.reverse / 0.9 } else { s.gears[self.gear.max(1) as usize - 1] };
-        for k in 0..n.min(4) {
+        for k in 0..n {
             if let Some(&(_, rate)) = rolling.iter().find(|(on, _)| *on == k) {
                 self.spins[k] = rate;
             } else {
                 let braking = throttle != 0.0 && (throttle < 0.0) != reversing;
-                let (to, rate) = if braking || (c.handbrake && k >= n / 2) {
+                let (to, rate) = if braking || (c.handbrake && (k >= n / 2 || self.kind.tracked())) {
                     (0.0, 14.0)
                 } else if s.driven.contains(&k) && throttle != 0.0 && power > 0.0 {
                     (throttle.signum() * self.rev * span / s.wheel.0, 5.0)
@@ -3285,7 +3467,9 @@ impl Vehicle {
         if a.backing > 0.0 {
             a.backing -= dt;
             c.throttle = -1.0;
-            c.steer = if a.round != 0.0 { a.round } else { self.steer_toward(want) };
+            // (On wheels, its nose goes the other way backing up.)
+            let back = if s.steer > 0.0 { 1.0 } else { -1.0 };
+            c.steer = if a.round != 0.0 { a.round * back } else { self.steer_toward(want) };
             return;
         }
         let main = s.boxes[0];
@@ -3391,7 +3575,9 @@ impl Vehicle {
         let off = wrap(want - self.yaw());
         let top = s.top;
         let arrive = if matches!(goal.how, Approach::Stop(_)) { (2.0 * ARRIVE.1 * (dist - short).max(0.0)).sqrt() } else { top };
-        let round = (top * (1.0 - off.abs() / VEER.0).max(0.0).powi(2)).max(VEER.1);
+        // (On tracks it turns where it stands.)
+        let least = if self.kind.tracked() { 0.8 } else { VEER.1 };
+        let round = (top * (1.0 - off.abs() / VEER.0).max(0.0).powi(2)).max(least);
         let room = |open: f32| if open >= feel - 0.05 { f32::INFINITY } else { (2.0 * ARRIVE.2 * (open - 2.0).max(0.0)).sqrt() };
         let go = if ground { top.min(arrive).min(round).min(room(them)).min(room(ahead).max(1.5)) } else { 0.0 };
         // Steering towards it (or round what's in the way), away from a wall
@@ -3688,10 +3874,20 @@ pub struct Ride {
     /// The arthropod's legs, as they go; the flash at each of its turrets'
     /// muzzles, and how long it shows yet (s); which turret fires next, and
     /// how long until it can (s).
+    /// (The tank's, at its machine gun's and its cannon's: and how big
+    /// each is.)
     legs: Vec<Leg>,
-    flashes: Vec<(Entity, f32)>,
+    flashes: Vec<(Entity, f32, f32)>,
     gun: usize,
     reload: f32,
+    /// The tank: how long until its cannon's loaded again (s); its tracks'
+    /// links, and how its wheels were when they were last laid round them
+    /// (left alone while they don't change); the insides of its hatchway and
+    /// its lid ([`hatchway`]).
+    loading: f32,
+    links: Vec<Entity>,
+    laid: Option<([f32; 2], [f32; WHEELS])>,
+    insides: Vec<Entity>,
     /// Which looks its model's parts are (its kind's, or the arthropod as
     /// it was first drawn: [`DRAWN_LOOKS`]).
     look: usize,
@@ -4464,7 +4660,7 @@ enum Dial {
 
 /// Each kind's gauges, as its model has them: the dial's middle, how big
 /// round it is, what it shows.
-const DIALS: [&[(Vec3, f32, Dial)]; 6] = [
+const DIALS: [&[(Vec3, f32, Dial)]; KINDS] = [
     &[(Vec3::new(-0.062, 1.13, -0.53), 0.04, Dial::Speed), (Vec3::new(0.062, 1.13, -0.53), 0.04, Dial::Revs)],
     &[(Vec3::new(-0.49, 1.03, -0.6), 0.042, Dial::Revs), (Vec3::new(-0.27, 1.03, -0.6), 0.042, Dial::Speed), (Vec3::new(-0.38, 1.06, -0.6), 0.022, Dial::Health)],
     &[(Vec3::new(-0.53, 1.23, -0.58), 0.04, Dial::Revs), (Vec3::new(-0.31, 1.23, -0.58), 0.05, Dial::Speed), (Vec3::new(-0.12, 1.23, -0.58), 0.04, Dial::Health)],
@@ -4476,7 +4672,8 @@ const DIALS: [&[(Vec3, f32, Dial)]; 6] = [
         (Vec3::new(-0.165, 0.897_90, -1.150_79), 0.048, Dial::Health),
     ],
     // (The arthropod has none: its eyes light up instead. Nor has the
-    // skateboard.)
+    // skateboard, or the tank.)
+    &[],
     &[],
     &[],
 ];
@@ -4484,7 +4681,7 @@ const DIALS: [&[(Vec3, f32, Dial)]; 6] = [
 /// How far each kind's dials lean back from facing straight back at the
 /// driver (rad): the motorcycle's look up at its rider from its bars, the
 /// helicopter's panel leans back a little.
-const DIAL_TILT: [f32; 6] = [0.75, 0.0, 0.0, 0.3, 0.0, 0.0];
+const DIAL_TILT: [f32; KINDS] = [0.75, 0.0, 0.0, 0.3, 0.0, 0.0, 0.0];
 
 /// How a kind's dials face: turned from facing +z as far as they lean back.
 fn dial_face(kind: Kind) -> Quat {
@@ -4517,6 +4714,8 @@ pub struct Driving {
     pub speed: f32,
     pub height: f32,
     pub rotor: f32,
+    /// How long until the tank's cannon's loaded again (s).
+    pub loading: f32,
     /// The gear it's in (-1: reverse), its engine's revs (a share of the
     /// red line), and how fast its tyres are sliding (m/s).
     pub gear: i8,
@@ -4545,8 +4744,8 @@ pub struct Driving {
     /// waiting for it to let itself down onto its belly first.
     pub boarding: Option<Boarding>,
     pub kneeling: bool,
-    /// What was in hand before getting into the arthropod (its guns are
-    /// worked from its seat), to be taken up again getting out.
+    /// What was in hand before getting into the arthropod or the tank (their
+    /// guns are worked from the seat), to be taken up again getting out.
     pub stowed: Option<Weapon>,
 }
 
@@ -4765,6 +4964,16 @@ impl Kind {
                 inside: (v(0.38, 1.11, 0.3), 1.5, 0.3, 0.6),
                 climb: None,
             },
+            // (In by the hatch on top, from either side: up onto the guard
+            // over its track, over the turret and down through the hatch.)
+            (Kind::Tank, _) => Doorway {
+                door: None,
+                by: (1.9, 0.5, 1.2),
+                square: (1.9, 0.5),
+                way: (v(0.0, 2.45, 0.3), 0.6, 0.1, 0.1),
+                inside: (Vec3::ZERO, 0.0, 0.0, 0.0),
+                climb: Some((v(1.12, 1.92, 0.45), 1.3, 0.3, 0.1)),
+            },
             // (No door: a leg swung over it, the hips up over the seat; the
             // pillion's the same, further back.)
             (Kind::Motorcycle, 0) => Doorway {
@@ -4848,6 +5057,8 @@ const BOARD_STRAIGHT: f32 = 0.35;
 /// The motorcycle: how long swinging a leg up over it takes, and settling
 /// onto the seat from there (s).
 const BOARD_OVER: (f32, f32) = (0.3, 0.24);
+/// And no less than this for each metre of the way (s): the tank's high.
+const BOARD_CLIMB: f32 = 0.21;
 /// Where the eyes are from the hips, standing (up), and stooped right over
 /// (up, and out ahead the way the body faces).
 const STAND_EYE: f32 = HIPS + EYE;
@@ -4936,19 +5147,28 @@ impl Boarding {
                             from = round;
                         }
                         keys.push(at(by, walk(&from, &by)));
-                        keys.extend(climb.map(|c| at(c, BOARD_OVER.0)));
-                        keys.extend([at(way, BOARD_OVER.0), at(sat, BOARD_OVER.1)]);
+                        // (Further, up and down the tank, longer.)
+                        let far = |a: &Key, b: &Key, time: f32| time.max(a.hips.distance(b.hips) * BOARD_CLIMB);
+                        keys.extend(climb.map(|c| at(c, far(&by, &c, BOARD_OVER.0))));
+                        keys.extend([at(way, far(climb.as_ref().unwrap_or(&way), &way, BOARD_OVER.0)), at(sat, far(&way, &sat, BOARD_OVER.1))]);
                     }
                     (false, true) => {
-                        keys.extend([sat, at(way, BOARD_OVER.1)]);
-                        keys.extend(climb.map(|c| at(c, BOARD_OVER.0)));
-                        keys.push(at(feet, BOARD_OVER.0));
+                        let far = |a: &Key, b: &Key, time: f32| time.max(a.hips.distance(b.hips) * BOARD_CLIMB);
+                        keys.extend([sat, at(way, far(&sat, &way, BOARD_OVER.1))]);
+                        keys.extend(climb.map(|c| at(c, far(&way, &c, BOARD_OVER.0))));
+                        keys.push(at(feet, far(climb.as_ref().unwrap_or(&feet), &feet, BOARD_OVER.0)));
                     }
                 }
             }
             // No side to go by (out, with no room by either; onto the
             // motorcycle from over it): straight there.
             None if out => keys.extend([sat, Key { time: BOARD_STRAIGHT, ..feet }]),
+            // (Stood on the tank: over its hatch, then down it.)
+            None if v.kind.tracked() => {
+                let hips = v.kind.doorway(s.row).way.0;
+                let above = Key { time: BOARD_STRAIGHT.max(feet.hips.distance(hips) * BOARD_CLIMB), through: true, ..Key::standing(hips, hips + Vec3::Y * STAND_EYE, 0.0) };
+                keys.extend([feet, above, Key { time: hips.distance(sat.hips) * BOARD_CLIMB, ..sat }]);
+            }
             None => keys.extend([feet, Key { time: BOARD_STRAIGHT, ..sat }]),
         }
         let count = keys.len().min(KEYS);
@@ -5051,8 +5271,8 @@ pub struct VehicleAssets {
     /// was first drawn: [`DRAWN_LOOKS`]); its wheels' tyres (a front one's
     /// and a back one's: the motorcycle's back one has the sprocket) and rim.
     looks: Vec<Vec<Look>>,
-    wheels: [[Handle<Mesh>; 2]; 6],
-    rims: [Handle<Mesh>; 6],
+    wheels: [[Handle<Mesh>; 2]; KINDS],
+    rims: [Handle<Mesh>; KINDS],
     /// The helicopter's main rotor's hub, one of its blades, its tail rotor.
     rotor: Handle<Mesh>,
     blade: Handle<Mesh>,
@@ -5074,17 +5294,17 @@ pub struct VehicleAssets {
     needle: Handle<Mesh>,
     /// Per kind, its wreck's pieces: each one's mesh (in the vehicle's
     /// frame), its middle and how far it reaches.
-    wreck: [Vec<(WreckPiece, Vec<WreckPiece>)>; 6],
+    wreck: [Vec<(WreckPiece, Vec<WreckPiece>)>; KINDS],
     /// Per model ([`BUILDS`]), for each of its parts in turn: the fragments
     /// it breaks into, thrown whole off a wreck and then hurt (none: it
     /// doesn't break).
-    parts: [Vec<Vec<WreckPiece>>; 7],
+    parts: [Vec<Vec<WreckPiece>>; KINDS + 1],
     /// What comes off whole and breaks, hurt, that's no part of a model:
     /// the fragments of each kind's tyres (a front one's and a back one's)
     /// and rim, of the arthropod's legs (as [`VehicleAssets::legs`]), and
     /// of the helicopter's tail rotor; each in the frame its mesh is in.
-    tyres: [[Vec<WreckPiece>; 2]; 6],
-    rim_bits: [Vec<WreckPiece>; 6],
+    tyres: [[Vec<WreckPiece>; 2]; KINDS],
+    rim_bits: [Vec<WreckPiece>; KINDS],
     leg_bits: [[Vec<WreckPiece>; 2]; 2],
     tail_bits: Vec<WreckPiece>,
     /// The arthropod's legs (as it usually is, and as first drawn): a
@@ -5093,6 +5313,10 @@ pub struct VehicleAssets {
     /// at a turret's muzzle.
     legs: [[Handle<Mesh>; 2]; 2],
     flash: Handle<Mesh>,
+    /// One link of the tank's tracks ([`tank::belts`]), and the insides of
+    /// its hatchway ([`tank::hatchway`]).
+    link: Handle<Mesh>,
+    hatchway: [Handle<Mesh>; 2],
 }
 
 impl VehicleAssets {
@@ -5178,7 +5402,8 @@ const PAINTS: [[u8; 3]; 11] = [
     [40, 120, 80],
     [70, 206, 200],
 ];
-const SUITS: [&[usize]; 6] = [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[0, 1, 2, 3, 4, 7, 8, 9], &[0, 1, 4, 7, 8, 9, 10]];
+const SUITS: [&[usize]; KINDS] =
+    [&[0, 1, 4, 8], &[0, 1, 2, 3, 4, 9], &[5, 6, 4, 0], &[7, 0, 1, 3], &[0, 1, 2, 3, 4, 7, 8, 9], &[0, 1, 4, 7, 8, 9, 10], &[5, 6, 2]];
 
 pub struct VehiclePlugin;
 
@@ -5261,11 +5486,23 @@ impl Ride {
         true
     }
 
+    /// The tank's cannon fired, its muzzle at `at`, along `way`: a flash
+    /// there, the gun thrown back in its mount, and the whole of it on its
+    /// tracks.
+    fn thrown_back(&mut self, at: Vec3, way: Vec3) {
+        self.v.recoil = RECOIL.0;
+        self.v.knock(at, -way * CANNON.1);
+        if let Some(flash) = self.flashes.get_mut(1) {
+            flash.1 = MUZZLE_FLASH * 2.0;
+        }
+    }
+
     /// Its shell as it is now, for what's shot or swung to meet
     /// ([`crate::collision::Shell`]): each part that's still on it, as far
     /// open as it is, its glass unless that's shattered; and its wheels.
-    /// (What turns or slides otherwise, its controls and the like, as
-    /// built.)
+    /// The tank's turret and what's on it are turned as far round as they
+    /// are (its gun as if it lay level). (What turns or slides otherwise,
+    /// its controls and the like, as built.)
     fn shell(&self, assets: &VehicleAssets, entity: Entity, boxes: std::ops::Range<usize>) -> crate::collision::Shell {
         use crate::collision::{Shell, ShellPart};
         let (pos, rot) = self.v.drawn();
@@ -5274,12 +5511,16 @@ impl Ride {
             if p.gone {
                 continue;
             }
+            let (pivot, turn) = match p.role {
+                Role::Tower | Role::Gun | Role::Barrel | Role::Hatch => (RING, Quat::from_rotation_y(self.v.aim.x)),
+                _ => (p.pivot, p.turned()),
+            };
             for (glass, tris) in look.solid.iter().enumerate() {
                 if tris.is_empty() || (glass == 1 && p.shattered) {
                     continue;
                 }
                 let (lo, hi) = (p.middle - p.half, p.middle + p.half);
-                parts.push(ShellPart { piece: n as u32, glass: glass == 1, tris: tris.clone(), lo, hi, pivot: p.pivot, turn: p.turned() });
+                parts.push(ShellPart { piece: n as u32, glass: glass == 1, tris: tris.clone(), lo, hi, pivot, turn });
             }
         }
         let s = self.v.spec();
@@ -5459,6 +5700,9 @@ pub fn still_model(commands: &mut Commands, assets: &VehicleAssets, kind: Kind, 
         }
         part(&assets.tail, &assets.base, Transform::from_translation(TAIL_HUB), root);
     }
+    for tf in belts(&v) {
+        part(&assets.link, &assets.base, tf, root);
+    }
     // (The arthropod up on its legs, as it stands.)
     if kind.walks() {
         for k in 0..6 {
@@ -5556,9 +5800,21 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
             .collect(),
         false => Vec::new(),
     };
-    let flashes = (0..2)
-        .filter_map(|k| pieces.iter().find(|p| p.role == Role::Turret(k)))
-        .map(|p| (part(&assets.flash, &assets.lamps, Transform::from_translation(Vec3::NEG_Z * BARREL).with_scale(Vec3::splat(1e-4)), p.entity), 0.0))
+    // (The tank's, at its machine gun's and its cannon's: a bigger one.)
+    let guns = (0..2).filter_map(|k| {
+        let gun = |role: Role| pieces.iter().find(|p| p.role == role).map(|p| p.entity);
+        let turret = gun(Role::Turret(k)).map(|e| (e, Vec3::NEG_Z * BARREL, 1.0));
+        turret.or_else(|| gun(Role::Gun).map(|e| (e, MUZZLES[k] - TRUNNION, [1.0, CANNON_FLASH][k])))
+    });
+    let flashes: Vec<(Entity, f32, f32)> = guns
+        .map(|(on, at, size)| (part(&assets.flash, &assets.lamps, Transform::from_translation(at).with_scale(Vec3::splat(1e-4)), on), 0.0, size))
+        .collect();
+    let links = belts(&v).into_iter().map(|tf| part(&assets.link, &assets.base, tf, root)).collect();
+    let insides = [Role::Tower, Role::Hatch]
+        .into_iter()
+        .zip(&assets.hatchway)
+        .filter_map(|(role, mesh)| pieces.iter().find(|p| p.role == role).map(|p| (p.entity, mesh)))
+        .map(|(on, mesh)| part(mesh, &assets.base, Transform::from_scale(Vec3::splat(1e-4)), on))
         .collect();
     // A light from each headlight (the helicopter's searchlight), on while
     // it's driven.
@@ -5569,6 +5825,7 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         Kind::Helicopter => (&[SEARCHLIGHT.0 + Quat::from_rotation_x(-SEARCHLIGHT.1) * Vec3::NEG_Z * 0.085], SEARCHLIGHT.1),
         Kind::Arthropod => (&SPOTLIGHTS, 0.15),
         Kind::Skateboard => (&[], 0.0),
+        Kind::Tank => (&TANK_LAMPS, 0.12),
     };
     let lamp = SpotLight { intensity: 0.0, range: 50.0, outer_angle: 0.6, inner_angle: 0.35, shadow_maps_enabled: false, ..default() };
     let aim = |at: Vec3| Transform::from_translation(at).with_rotation(Quat::from_rotation_x(-down));
@@ -5604,6 +5861,10 @@ pub fn spawn_as(commands: &mut Commands, assets: &VehicleAssets, v: Vehicle, rng
         flashes,
         gun: 0,
         reload: 0.0,
+        loading: 0.0,
+        links,
+        laid: None,
+        insides,
         look,
         crew: Vec::new(),
         player: None,
@@ -5638,7 +5899,8 @@ fn step_out(p: &mut Player, world: &CollisionWorld, v: &Vehicle, at: Vec3, vel: 
 /// What the keys ask a vehicle to do, handling as the settings say (Z and
 /// X change gear by hand if they say so; A and D steer unless the vehicle
 /// steers itself where the camera looks). Space: the handbrake; the
-/// skateboard's kickflip, as it's pressed.
+/// skateboard's kickflip, as it's pressed (the tank's machine gun:
+/// [`gunnery`]).
 fn controls(keys: &Keys, kind: Kind, settings: &PlayerSettings) -> Controls {
     let up = keys.pressed(Action::Jump);
     let board = kind == Kind::Skateboard;
@@ -5646,7 +5908,7 @@ fn controls(keys: &Keys, kind: Kind, settings: &PlayerSettings) -> Controls {
         throttle: keys.axis(Action::Forward, Action::Back),
         steer: keys.axis(Action::Right, Action::Left),
         lift: up as u8 as f32 - (keys.pressed(Action::Walk) || keys.pressed(Action::Crouch)) as u8 as f32,
-        handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard),
+        handbrake: up && !matches!(kind, Kind::Helicopter | Kind::Arthropod | Kind::Skateboard | Kind::Tank),
         flip: board && keys.just_pressed(Action::Jump),
         boost: keys.pressed(Action::Sprint),
         shift: keys.just_pressed(Action::GearUp) as i8 - keys.just_pressed(Action::GearDown) as i8,
@@ -6151,6 +6413,14 @@ fn drive(
                 effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(x, v.travel[k] + 0.05, z), v.up() - v.vel.normalize_or_zero() * 0.5);
             }
         }
+        // (Tracks throw it up behind them, going at any speed.)
+        if v.kind.tracked() && v.grounded && v.vel.length() > 3.0 && v.wet <= 0.0 && ride.dust <= 0.0 {
+            ride.dust = 0.12;
+            let end = if v.speed() < 0.0 { -1.0 } else { 1.0 };
+            for x in [-1.08, 1.08] {
+                effects.burst(Burst::Dust, v.pos + v.rot * Vec3::new(x, 0.1, 2.2 * end), v.up() * 0.6 - v.vel.normalize_or_zero());
+            }
+        }
         // Its exhaust: a puff now and then ticking over, more pulling away
         // and at each change of gear (not with the pipe under water).
         ride.puff -= dt;
@@ -6316,7 +6586,9 @@ pub(crate) fn ride_along(
     // The view turns with it (unless they're driving it and it steers
     // where the view looks, or it turns to face where the view looks).
     let turned = wrap(p.heading - driving.heading);
-    if !(settings.steer_by_camera && k == 0) && !walks {
+    // (Nor in the tank: its turret comes round to where they look, and
+    // stays on that as its hull turns under it.)
+    if !(settings.steer_by_camera && k == 0) && !v.kind.armed() {
         p.yaw += turned;
     } else if v.reframed != 0.0 {
         // (Its frame come level again, the view's yaw in it too.)
@@ -6336,6 +6608,7 @@ pub(crate) fn ride_along(
     driving.overturned = v.overturned() && !v.flipping();
     driving.speed = v.speed();
     driving.rotor = v.rotor;
+    driving.loading = ride.loading;
     (driving.health, driving.burning) = (ride.health, ride.burning());
     (driving.gear, driving.rev, driving.slide) = (v.gear, v.rev, v.slide);
     let below = v.pos + v.up() * 0.1;
@@ -6822,6 +7095,12 @@ fn animate(
                 let parked = !astride && v.grounded && v.vel.length() < 0.5;
                 v.stand = toward(v.stand, parked as u8 as f32, dt / STAND_TIME);
             }
+            // The tank's hatch, open while someone's on their way through it;
+            // its gun running out again after a shot.
+            if v.kind.tracked() {
+                v.hatch = toward(v.hatch, !boardings.is_empty() as u8 as f32, dt / HATCH_TIME);
+                v.recoil = (v.recoil - RECOIL.1 * dt).max(0.0);
+            }
         }
         // How things are pushed about in it (gravity, its speeding up and
         // slowing down and turning), and the wind of its going.
@@ -6926,6 +7205,22 @@ fn animate(
                 tf.set_if_neq(Transform { translation: v.hub(k), rotation: turned * Quat::from_rotation_x(-v.rolled[k]), ..*tf });
             }
         }
+        // The tank's tracks, laid afresh round its wheels as they've turned
+        // or risen.
+        let now = ([v.rolled[MIDDLE], v.rolled[MIDDLE + 1]], v.travel);
+        if !ride.links.is_empty() && ride.laid != Some(now) {
+            for (link, to) in ride.links.iter().zip(belts(v)) {
+                if let Ok(mut tf) = transforms.get_mut(*link) {
+                    *tf = to;
+                }
+            }
+            ride.laid = Some(now);
+        }
+        for inside in &ride.insides {
+            if let Ok(mut tf) = transforms.get_mut(*inside) {
+                tf.set_if_neq(Transform::from_scale(Vec3::splat(if v.hatch > 0.0 { 1.0 } else { 1e-4 })));
+            }
+        }
         if let Some((main, tail)) = ride.rotors {
             if let Ok(mut tf) = transforms.get_mut(main) {
                 tf.set_if_neq(Transform { rotation: Quat::from_rotation_y(v.spin), ..*tf });
@@ -6987,10 +7282,27 @@ const MUZZLE_FLASH: f32 = 0.05;
 const CREW_GUNS: (f32, f32, f32, f32) = (0.2, 6.0, 0.03, 45.0);
 const BURST: (f32, f32) = (1.2, 1.8);
 const ON_TARGET: f32 = 0.1;
+/// The tank's cannon: how long it takes to load (s), and how hard a shot
+/// throws the tank back (m/s). A creature at it: how long it takes over
+/// that, how near and how far off it fires it at what it's after (m: nearer
+/// it'd be in the blast itself, and uses the machine gun), and how widely it
+/// scatters (rad). (How its shells fly, and how far they burst:
+/// [`crate::explosives::CANNON`].)
+const CANNON: (f32, f32) = (2.2, 0.9);
+const CREW_CANNON: (f32, f32, f32, f32) = (3.6, 9.0, 70.0, 0.012);
+/// How hard one of its shells hits, to one of the player's rockets.
+const CREW_SHELL: f32 = 0.5;
 
-/// The arthropod's guns. While someone's in it, whatever they had in hand
-/// is put away (its seat is [`player::Seat::armed`]: their hands are on its
-/// sticks), to be taken up again once they're out. Its turrets swivel
+/// The tank's cannon fired, heard at `at` (none: from inside it): a gun's
+/// report, deep, on top of an explosion's.
+pub(crate) fn cannon_heard(sfx: &mut Sfx, at: Option<Vec3>) {
+    sfx.cue(Sound::ShotgunFire, at, 1.2, 0.42);
+    sfx.cue(Sound::Explosion, at, 0.6, 1.35);
+}
+
+/// The arthropod's guns, and the tank's. While someone's in it, whatever
+/// they had in hand is put away (its seat is [`player::Seat::armed`]: their
+/// hands are on its sticks), to be taken up again once they're out. Its turrets swivel
 /// together, as far as they turn, to aim at what's under its driver's
 /// crosshair (straight ahead, with no one in it); left click, held, fires
 /// them by turns, each from its muzzle at that (once they're round to it;
@@ -6999,9 +7311,21 @@ const ON_TARGET: f32 = 0.1;
 /// them at it in bursts once they're round to it, while it's near enough
 /// and in plain sight of the muzzle (glass aside): its shots fly as a
 /// creature's do ([`crate::enemies::Attacks`]).
-#[allow(clippy::too_many_arguments)]
+///
+/// The tank's turret comes round to what its driver's looking at, all the
+/// way round but no faster than it turns ([`tank::lay`]), its gun raised or
+/// lowered as it does and laid over that for how far the shell drops on the
+/// way; it stays as it is with no one at it. Left click fires the cannon,
+/// once it's loaded, space held the machine gun beside it (right click's the
+/// spawn menu's, from any seat); a creature uses the one or the other by how
+/// far off what it's after is. A shell's an [`explosives::Shell`] as a
+/// rocket is, its burst one of the [`crate::explosives::Blasts`]; the shot
+/// throws the gun back in its mount and the tank back on its tracks.
+///
+/// [`explosives::Shell`]: crate::explosives::Shell
+#[allow(clippy::too_many_arguments, clippy::type_complexity)]
 fn gunnery(
-    time: Res<Time>,
+    (time, mut commands, shells): (Res<Time>, Commands, Option<Res<crate::explosives::ShellAssets>>),
     keys: Keys,
     game: Res<GameState>,
     (mut settings, player, mut driving): (ResMut<PlayerSettings>, Res<Player>, ResMut<Driving>),
@@ -7030,34 +7354,57 @@ fn gunnery(
     let aiming = driving.vehicle.filter(|_| armed && driving.boarding.is_none() && !driving.kneeling && game.aiming() && player.free.is_none());
     let rng = rng.get_or_insert_with(|| Rng::new(0x007A_27E7));
     for (e, mut ride) in &mut rides {
-        let ride = &mut *ride;
-        if !ride.v.kind.walks() {
+        if !ride.v.kind.armed() {
             continue;
         }
-        for (_, left) in &mut ride.flashes {
+        let ride = &mut *ride;
+        let tank = ride.v.kind.tracked();
+        for (_, left, _) in &mut ride.flashes {
             *left = (*left - dt).max(0.0);
         }
         ride.reload = (ride.reload - dt).max(0.0);
+        ride.loading = (ride.loading - dt).max(0.0);
         // At what's under the crosshair, from between them; a creature at
         // them, at the head of what it's after.
         let (pos, rot) = (ride.v.pos, ride.v.shown());
         let gunner = ride.driver().filter(|c| c.boarding.is_none() && !c.kneeling && ride.wrecked.is_none());
         let gunner = gunner.and_then(|c| creatures.get(c.who).ok()).filter(|(_, c)| c.brain.alive() && c.brain.hunting());
         let gunner = gunner.and_then(|(who, c)| c.brain.focus.map(|at| (who, c.brain.side, c.brain.strength(&cfg), at)));
-        let target = match (aiming == Some(e), gunner) {
+        let mut sky = false;
+        let target: Option<Vec3> = match (aiming == Some(e), gunner) {
             (true, _) => {
                 let (eye, dir) = player.sight();
-                Some(eye + dir * world.ray(eye, eye + dir * GUNS.3).map_or(GUNS.3, |h| h.t * GUNS.3))
+                let hit = world.ray(eye, eye + dir * GUNS.3);
+                sky = hit.is_none();
+                Some(eye + dir * hit.map_or(GUNS.3, |h| h.t * GUNS.3))
             }
             (false, Some((.., at))) => Some(at),
             (false, None) => None,
         };
+        // The tank's gun, laid on that: how the shell's to go for it to come
+        // down there, or straight at the sky (with nothing to come down on,
+        // laid over it'd only stand up in front of what's looked at); its
+        // turret turned the short way round to it.
+        let mut shell = Vec3::ZERO;
+        if tank {
+            if let Some(t) = target {
+                let hinge = pos + rot * ride.v.on(Role::Tower, TRUNNION);
+                let fall = if sky { Vec3::ZERO } else { crate::effects::pulled(&world.pull, hinge, crate::explosives::CANNON.1) };
+                shell = tank::over(hinge, t, fall);
+                let want = tank::lay(&ride.v, shell);
+                let aim = &mut ride.v.aim;
+                let (turn, raise) = (LAYING.2 * dt, LAYING.3 * dt);
+                *aim = Vec2::new(wrap(aim.x + wrap(want.x - aim.x).clamp(-turn, turn)), toward(aim.y, want.y, raise));
+            }
+        }
         let want = target.map_or(Vec2::ZERO, |t| {
             let d = rot.inverse() * (t - pos) - (TURRETS[0] + TURRETS[1]) * 0.5;
             Vec2::new((-d.x).atan2(-d.z).clamp(-TRAVERSE.0, TRAVERSE.0), d.y.atan2(d.xz().length()).clamp(TRAVERSE.1, TRAVERSE.2))
         });
-        let aim = &mut ride.v.aim;
-        *aim = Vec2::new(toward(aim.x, want.x, SWIVEL * dt), toward(aim.y, want.y, SWIVEL * dt));
+        if !tank {
+            let aim = &mut ride.v.aim;
+            *aim = Vec2::new(toward(aim.x, want.x, SWIVEL * dt), toward(aim.y, want.y, SWIVEL * dt));
+        }
         let Some(target) = target else { continue };
         // A creature at them: in bursts, once they're round to it, near
         // enough and in plain sight.
@@ -7067,16 +7414,28 @@ fn gunnery(
             if crew.burst <= -BURST.1 {
                 crew.burst = BURST.0;
             }
+            // (The tank's cannon, at anyone far enough off for it.)
+            let (muzzle, barrel) = ride.v.muzzle(1);
+            let off = target.distance(muzzle);
+            if tank && off > CREW_CANNON.1 && off < CREW_CANNON.2 {
+                if ride.loading > 0.0 || dt <= 0.0 || shell.angle_between(barrel) > ON_TARGET * 0.3 || !world.clear_past_glass(muzzle, target) {
+                    continue;
+                }
+                ride.loading = CREW_CANNON.0;
+                let vel = combat::scatter(shell, CREW_CANNON.3, rng) * crate::explosives::CANNON.0;
+                attacks.push(who, side, crate::enemies::Attack::Shell { kind: ShellKind::Cannon, from: muzzle, vel, damage: settings.rocket_damage * CREW_SHELL * strength });
+                ride.thrown_back(muzzle, barrel);
+                continue;
+            }
             let k = ride.gun;
-            let v = &ride.v;
-            let muzzle = pos + rot * v.on(Role::Turret(k), TURRETS[k] + Vec3::NEG_Z * BARREL);
-            let barrel = rot * (Quat::from_rotation_y(v.aim.x) * Quat::from_rotation_x(v.aim.y) * Vec3::NEG_Z);
+            let (muzzle, barrel) = ride.v.muzzle(k);
             let at = (target - muzzle).normalize_or(barrel);
             let ready = crew.burst > 0.0 && ride.reload <= 0.0 && dt > 0.0 && at.angle_between(barrel) < ON_TARGET;
             if !ready || target.distance(muzzle) > CREW_GUNS.3 || !world.clear_past_glass(muzzle, target) {
                 continue;
             }
-            (ride.gun, ride.reload) = (1 - k, CREW_GUNS.0);
+            (ride.gun, ride.reload) = (if tank { 0 } else { 1 - k }, CREW_GUNS.0);
+            let at = if tank && target.distance(muzzle) < BESIDE { barrel } else { at };
             let dir = combat::scatter(at, CREW_GUNS.2, rng);
             attacks.push(who, side, crate::enemies::Attack::Shot { from: muzzle, dir, damage: CREW_GUNS.1 * strength, weapon: Weapon::Gun });
             if let Some(flash) = ride.flashes.get_mut(k) {
@@ -7085,16 +7444,34 @@ fn gunnery(
             ride.v.knock(muzzle, -dir * 0.02);
             continue;
         }
-        if !keys.pressed(Action::Fire) || ride.reload > 0.0 || ride.wrecked.is_some() || dt <= 0.0 {
+        if ride.wrecked.is_some() || dt <= 0.0 {
+            continue;
+        }
+        if tank && keys.pressed(Action::Fire) && ride.loading <= 0.0 && let Some(shells) = &shells {
+            use crate::explosives::{self, CANNON as SHELL};
+            let (muzzle, barrel) = ride.v.muzzle(1);
+            // (Its barrel through a wall: from this side of it.)
+            let hinge = pos + rot * ride.v.on(Role::Tower, TRUNNION);
+            let from = world.raycast_static(hinge, muzzle).map_or(muzzle, |(t, _)| hinge + barrel * (t * hinge.distance(muzzle) - 0.3).max(0.0));
+            let dir = if shell.dot(barrel) > 0.9995 { shell } else { barrel };
+            let owner = crate::javelin::Owner { by: Who::Player, side: Side::Ally, damage: settings.rocket_damage * SHELL.4 };
+            explosives::launch(&mut commands, shells, ShellKind::Cannon, from, dir * SHELL.0, owner);
+            cannon_heard(&mut sfx, None);
+            effects.burst(Burst::Dust, muzzle, barrel);
+            ride.loading = CANNON.0;
+            ride.thrown_back(muzzle, barrel);
+            combat::alert(&mut creatures, pos);
+        }
+        // (The tank's machine gun, on space.)
+        if !keys.pressed(if tank { Action::Jump } else { Action::Fire }) || ride.reload > 0.0 {
             continue;
         }
         let k = ride.gun;
-        (ride.gun, ride.reload) = (1 - k, GUNS.0);
-        let v = &ride.v;
-        let muzzle = pos + rot * v.on(Role::Turret(k), TURRETS[k] + Vec3::NEG_Z * BARREL);
-        let barrel = rot * (Quat::from_rotation_y(v.aim.x) * Quat::from_rotation_x(v.aim.y) * Vec3::NEG_Z);
+        (ride.gun, ride.reload) = (if tank { 0 } else { 1 - k }, GUNS.0);
+        let (muzzle, barrel) = ride.v.muzzle(k);
         let at = (target - muzzle).normalize_or(barrel);
-        let dir = combat::scatter(if at.dot(barrel) > 0.995 { at } else { barrel }, GUNS.2, rng);
+        let across = tank && target.distance(muzzle) < BESIDE;
+        let dir = combat::scatter(if at.dot(barrel) > 0.995 && !across { at } else { barrel }, GUNS.2, rng);
         let mut boxes = Vec::new();
         for (entity, c) in &creatures {
             if c.brain.alive() {
@@ -7270,11 +7647,12 @@ fn tripod(k: usize) -> usize {
 /// foot where it is ([`Vehicle::feet`]: its steps are taken with the
 /// simulation), the knee bent up between as its joints let it ([`knee`]); a
 /// tread heard as each foot lands.
-/// And the flashes at its turrets' muzzles, while they show.
+/// And the flashes at its turrets' muzzles, and at the tank's guns', while
+/// they show.
 fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride>, mut transforms: Query<&mut Transform>) {
     for mut ride in &mut rides {
         let ride = &mut *ride;
-        if ride.legs.is_empty() {
+        if ride.flashes.is_empty() {
             continue;
         }
         let v = &ride.v;
@@ -7293,10 +7671,10 @@ fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride
             }
         }
         // (A flash's turned a different way round each time it shows.)
-        for (k, &(flash, left)) in ride.flashes.iter().enumerate() {
+        for (k, &(flash, left, size)) in ride.flashes.iter().enumerate() {
             if let Ok(mut t) = transforms.get_mut(flash) {
                 let roll = Quat::from_rotation_z((ride.blink * 37.0 + k as f32 * 2.0) % TAU);
-                let (scale, rotation) = if left > 0.0 { (Vec3::ONE, roll) } else { (Vec3::splat(1e-4), Quat::IDENTITY) };
+                let (scale, rotation) = if left > 0.0 { (Vec3::splat(size), roll) } else { (Vec3::splat(1e-4), Quat::IDENTITY) };
                 t.set_if_neq(Transform { scale, rotation, ..*t });
             }
         }
@@ -7308,7 +7686,7 @@ fn stride(game: Res<GameState>, mut sfx: ResMut<Sfx>, mut rides: Query<&mut Ride
 
 /// Each kind's model, in [`Kind::ALL`]'s order (and after them, the
 /// arthropod's as it was first drawn).
-const BUILDS: [fn() -> Vec<Part>; 7] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard, arthropod_drawn];
+const BUILDS: [fn() -> Vec<Part>; KINDS + 1] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard, tank, arthropod_drawn];
 
 /// The wrecks' pieces being made, off to the side (they take a while: a
 /// third of a second in all, which the game would otherwise spend before
@@ -7321,10 +7699,10 @@ struct Wrecks(Arc<OnceLock<Broken>>);
 /// fragments; and those of what else comes off whole (as
 /// [`VehicleAssets::tyres`] and the rest have them).
 struct Broken {
-    shells: [Pieces; 6],
-    parts: [Vec<Fragments>; 7],
-    tyres: [[Fragments; 2]; 6],
-    rims: [Fragments; 6],
+    shells: [Pieces; KINDS],
+    parts: [Vec<Fragments>; KINDS + 1],
+    tyres: [[Fragments; 2]; KINDS],
+    rims: [Fragments; KINDS],
     legs: [[Fragments; 2]; 2],
     tail: Fragments,
 }
@@ -7477,6 +7855,8 @@ fn assets(mesh: &mut impl FnMut(Mesh) -> Handle<Mesh>, material: &mut impl FnMut
         tail_bits: default(),
         legs: legs.map(|pair| pair.map(|l| mesh(l.mesh()))),
         flash: mesh(muzzle_flash().mesh()),
+        link: mesh(track_link().mesh()),
+        hatchway: hatchway().map(|s| mesh(s.mesh())),
     }
 }
 
@@ -7661,6 +8041,10 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
             thrown.push((Thrown::Whole(part, offset, splinters), centre, Vec3::new(0.07, 0.07, long * 0.5), false));
         }
     }
+    // (The tank's lid thrown off it, its inside's seen after all.)
+    for &inside in &ride.insides {
+        b.commands.entity(inside).insert(Transform::IDENTITY);
+    }
     // (The doors and lids before what's inside.)
     // (Not the smallest of them, the lights on the dashboard: too small to see go.)
     let mut whole: Vec<(usize, &Piece)> =
@@ -7668,18 +8052,20 @@ fn fall_apart(b: &mut Breaking, e: Entity, ride: &Ride) {
     whole.sort_by_key(|(_, p)| p.hinge.is_none());
     let fragments = &b.assets.parts[ride.look];
     for (n, p) in whole {
-        let centre = p.moved(p.middle);
-        // (Its fragments, made as it's built: turned as it is on its
-        // hinge, each from its own middle.)
-        let turned = p.turned();
+        // (Where it is as it's worked, the tank's turret as far round as it
+        // is; its fragments, made as it's built, turned as it is, each from
+        // its own middle.)
+        let (hung, turned) = v.placed(p.role, p.pivot).unwrap_or((p.pivot, p.turned()));
+        let moved = |at: Vec3| hung + turned * (at - p.pivot);
+        let centre = moved(p.middle);
         let splinters = fragments.get(n).into_iter().flatten().map(|(mesh, at, half)| Splinter {
             mesh: mesh.clone(),
             material: charred.clone(),
-            middle: p.moved(*at) - centre,
+            middle: moved(*at) - centre,
             half: *half,
             placed: Transform::from_translation(-(turned * *at)).with_rotation(turned),
         });
-        let offset = Transform::from_translation(p.pivot - centre).with_rotation(turned);
+        let offset = Transform::from_translation(hung - centre).with_rotation(turned);
         thrown.push((Thrown::Whole(p.entity, offset, Arc::new(splinters.collect())), centre, p.half, false));
     }
     let n = b.gibs.budget(thrown.len());

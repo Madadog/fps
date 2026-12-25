@@ -36,7 +36,8 @@ pub enum Action {
     Back,
     Left,
     Right,
-    /// Up, flying; a vehicle's handbrake; a skateboard's kickflip.
+    /// Up, flying; a vehicle's handbrake; a skateboard's kickflip; a tank's
+    /// machine gun.
     Jump,
     /// The surfboard, if it's on; down, flying.
     Crouch,

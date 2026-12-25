@@ -79,8 +79,8 @@
 //! with no wall in the way, else by the way round wide enough for it
 //! ([`Brain::drive_way`]), keeping clear of those they wouldn't go after.
 //! On wheels they run down whoever they're after, round again for another
-//! go and another; in the arthropod they stand off and fire its guns at
-//! them; in the helicopter they land short of them. They get out near
+//! go and another; in the arthropod or the tank they stand off and fire its
+//! guns at them; in the helicopter they land short of them. They get out near
 //! whoever it is once they're on foot (the helicopter landed first, the
 //! arthropod let down; not while running them down, nor at its guns),
 //! having run them down a few times, or with nothing left to go after, or
@@ -269,7 +269,7 @@ const MOUNT_TIME: f32 = 12.0;
 const RIDE_WAIT: f32 = 8.0;
 /// Driving: how wide a way it goes by round walls (m), and how near a point
 /// on that way it's passed it (m); how far short of whoever it's after it
-/// pulls up (m), and in the arthropod, its guns at them.
+/// pulls up (m), and in the arthropod or the tank, its guns at them.
 const ROAD: (f32, f32) = (2.6, 5.0);
 const PULL_UP: (f32, f32) = (6.0, 14.0);
 
@@ -4162,12 +4162,13 @@ impl Brain {
     /// (as on foot, a moment to bring it to bear first), where there's a way
     /// out of the vehicle for the shot ([`Brain::fire`]); with a sword or a
     /// hammer, swings at whoever comes within its reach. Not at the
-    /// arthropod's guns (its hands are on those: [`crate::vehicles`]), nor
+    /// arthropod's guns or the tank's (its hands are on those:
+    /// [`crate::vehicles`]), nor
     /// with nothing in hand (there's no lunging from a seat).
     fn fight_from_seat(&mut self, s: &mut Senses, cfg: &EnemySettings, rng: &mut Rng, quarry: Option<Target>, dt: f32, out: &mut Outcome) {
         self.aim = None;
         let car = self.vehicle.and_then(|e| s.vehicles.iter().find(|c| c.entity == e));
-        let gunner = !self.passenger && car.is_some_and(|c| c.kind == Kind::Arthropod);
+        let gunner = !self.passenger && car.is_some_and(|c| c.kind.armed());
         let Some(q) = quarry.filter(|_| !gunner && self.in_hand()) else { return };
         if self.shoots() {
             if self.sees && self.body.pos.distance(q.pos) < self.range() {
@@ -4197,10 +4198,10 @@ impl Brain {
     /// ally with no one to fight, after the player), straight there with
     /// nothing in the way, else by the way round wide enough for it
     /// ([`Brain::drive_way`]); the helicopter straight there over it all. On
-    /// wheels it runs down what it's after; in the arthropod it stands off,
-    /// its guns at them ([`crate::vehicles`]); else it stops short of them.
-    /// It gets out near them once they're on foot (not while running them
-    /// down, nor at the arthropod's guns); with nothing to go after; or with
+    /// wheels it runs down what it's after; in the arthropod or the tank it
+    /// stands off, its guns at them ([`crate::vehicles`]); else it stops short
+    /// of them. It gets out near them once they're on foot (not while running
+    /// them down, nor at guns like those); with nothing to go after; or with
     /// the vehicle no good any more (wrecked, burning, on its roof,
     /// drowned) or gone.
     fn think_driving(&mut self, s: &mut Senses, cfg: &EnemySettings, quarry: Option<Target>) {
@@ -4215,7 +4216,7 @@ impl Brain {
         let kind = car.as_ref().map(|c| c.kind);
         let pos = self.body.pos;
         let goal = self.drive_after(s, quarry);
-        let (flies, guns, hunting) = (kind == Some(Kind::Helicopter), kind == Some(Kind::Arthropod), quarry.is_some());
+        let (flies, guns, hunting) = (kind == Some(Kind::Helicopter), kind.is_some_and(Kind::armed), quarry.is_some());
         let ram = hunting && !flies && !guns;
         // (The helicopter comes down further off: its rotor's wide.)
         let reach = if flies { DRIVE.2 * 2.0 } else { DRIVE.2 };
@@ -7238,6 +7239,7 @@ fn attack(
                         ShellKind::Rocket => sfx.at(Sound::RocketFire, from),
                         ShellKind::Grenade => sfx.at(Sound::GrenadeFire, from),
                         ShellKind::Glob => {}
+                        ShellKind::Cannon => crate::vehicles::cannon_heard(&mut sfx, Some(from)),
                     }
                 }
             }
@@ -8986,10 +8988,12 @@ mod tests {
         assert!(b.drive == goal(&far, Approach::Ram) && !b.alight && b.body.pos == Vec3::new(0.0, 1.2, 0.0), "{:?} {}", b.drive, b.alight);
         let b = driver(&near, &car, Side::Enemy);
         assert!(b.drive == goal(&near, Approach::Ram) && !b.alight, "{:?}", b.drive);
-        // In the arthropod: standing off, its guns at them. In the
-        // helicopter: down short of them, and out once near.
-        let b = driver(&near, &of(Kind::Arthropod), Side::Enemy);
-        assert!(b.drive == goal(&near, Approach::Stop(PULL_UP.1)) && !b.alight, "{:?}", b.drive);
+        // In the arthropod or the tank: standing off, its guns at them. In
+        // the helicopter: down short of them, and out once near.
+        for kind in [Kind::Arthropod, Kind::Tank] {
+            let b = driver(&near, &of(kind), Side::Enemy);
+            assert!(b.drive == goal(&near, Approach::Stop(PULL_UP.1)) && !b.alight, "{kind:?}: {:?}", b.drive);
+        }
         let b = driver(&far, &of(Kind::Helicopter), Side::Enemy);
         assert!(b.drive == goal(&far, Approach::Stop(PULL_UP.0)) && !b.alight, "{:?}", b.drive);
         assert!(driver(&player_at(Vec3::new(0.0, 0.0, -15.0)), &of(Kind::Helicopter), Side::Enemy).alight);

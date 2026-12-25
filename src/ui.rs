@@ -229,6 +229,11 @@ fn vehicle_hud(ctx: &egui::Context, d: &Driving, manual: bool, by_camera: bool, 
                     let kneeling = if d.kneeling { "  · letting itself down" } else { "" };
                     (format!("{speed}  {:>4.1} m up{kneeling}", d.height), help)
                 }
+                vehicles::Kind::Tank => {
+                    let gun = if d.loading > 0.0 { "loading" } else { "loaded" };
+                    let help = format!("{ahead}/{back} ahead / back · {sides} turn, standing too · look to aim · {} cannon · {up} machine gun · {fast} faster · {} horn · {lights} · {out} get out", k(Action::Fire), k(Action::Horn));
+                    (format!("{speed}  · {gun}"), help)
+                }
                 vehicles::Kind::Skateboard => (speed, format!("{ahead} push · {back} brake · {steer} · {up} kickflip · {fast} push harder · {out} get off")),
                 vehicles::Kind::Helicopter => {
                     let rotor = if d.rotor < 0.6 { "  · rotor spinning up" } else { "" };

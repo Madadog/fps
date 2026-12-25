@@ -1,7 +1,8 @@
 //! Things that blow up. Rockets fly straight and go off on what they hit;
 //! grenades are lobbed, bounce about and go off when their fuse runs out, or
 //! at once on anyone they're meant for; spitters' globs fall in a high arc
-//! and burst where they land. A blast ([`Blast`]) hurts everyone near it who
+//! and burst where they land; a tank's shells go fast, dropping a little on
+//! the way. A blast ([`Blast`]) hurts everyone near it who
 //! isn't on its maker's side, less the further off they are and not at all
 //! behind a wall, and throws them, the cubes and the vehicles about: the
 //! one who fired it too, which is how a rocket at your own feet (it hurts a
@@ -38,6 +39,10 @@ pub const GRENADE: (f32, f32, f32, f32, f32) = (20.0, 20.0, 2.2, 5.0, 0.7);
 /// How much of its speed a grenade keeps bouncing: into what it hit, and
 /// along it; slower than the last, on the ground, it stays where it is.
 const BOUNCE: (f32, f32, f32) = (0.42, 0.75, 1.2);
+/// A tank's shells: how fast they fly (m/s), how hard they fall (m/s²), how
+/// long before they give out (s), how far their blast reaches (m), and how
+/// much harder than a rocket's it hurts.
+pub const CANNON: (f32, f32, f32, f32, f32) = (110.0, 5.0, 4.0, 5.6, 1.4);
 /// Globs: how hard they fall (m/s²), and how far they splash (m).
 pub const GLOB: (f32, f32) = (12.0, 2.6);
 /// How much of a blast someone in a vehicle feels.
@@ -54,9 +59,10 @@ pub enum ShellKind {
     Rocket,
     Grenade,
     Glob,
+    Cannon,
 }
 
-/// A rocket, a grenade or a glob on its way.
+/// A rocket, a grenade, a glob or a tank's shell on its way.
 #[derive(Component)]
 pub struct Shell {
     pub kind: ShellKind,
@@ -93,7 +99,7 @@ pub struct Blasts(pub Vec<Blast>);
 #[derive(Resource)]
 pub struct ShellAssets {
     /// Per [`ShellKind`].
-    meshes: [Handle<Mesh>; 3],
+    meshes: [Handle<Mesh>; 4],
     material: Handle<StandardMaterial>,
 }
 
@@ -107,7 +113,8 @@ impl Plugin for ExplosivesPlugin {
 
 /// A rocket, its nose along -z: a tube with a pointed nose, fins and a
 /// flame behind. A grenade: a ball with a band round it and a cap. A glob.
-fn meshes() -> [Shape; 3] {
+/// A tank's shell, glowing at its base.
+fn meshes() -> [Shape; 4] {
     let (body, dark, nose, flame) = (srgb(190, 190, 190), srgb(95, 95, 95), srgb(226, 64, 70), srgb(255, 225, 158));
     let at = |z: f32| Vec3::new(0.0, 0.0, z);
     let mut rocket = Shape::default();
@@ -126,7 +133,11 @@ fn meshes() -> [Shape; 3] {
     let mut glob = Shape::default();
     glob.ball(Vec3::ZERO, Vec3::new(0.16, 0.14, 0.16), 1, srgb(150, 220, 70));
     glob.ball(Vec3::new(0.05, 0.03, 0.12), Vec3::splat(0.07), 0, srgb(190, 240, 110));
-    [rocket, grenade, glob]
+    let mut shell = Shape::default();
+    shell.tube(at(0.12), at(-0.1), (0.055, 0.055), 8, srgb(150, 120, 70));
+    shell.tube(at(-0.1), at(-0.28), (0.055, 0.006), 8, dark);
+    shell.tube(at(0.12), at(1.5), (0.045, 0.004), 6, flame);
+    [rocket, grenade, glob, shell]
 }
 
 fn load(mut commands: Commands, mut meshes_: ResMut<Assets<Mesh>>, mut materials: ResMut<Assets<StandardMaterial>>) {
@@ -137,6 +148,12 @@ fn load(mut commands: Commands, mut meshes_: ResMut<Assets<Mesh>>, mut materials
 }
 
 impl ShellAssets {
+    /// None to draw, for tests in which shells fly.
+    #[cfg(test)]
+    pub fn blank() -> ShellAssets {
+        ShellAssets { meshes: default(), material: default() }
+    }
+
     /// Something to draw with each mesh, for warming up (see
     /// [`crate::effects`]).
     pub fn looks(&self) -> impl Iterator<Item = (Mesh3d, MeshMaterial3d<StandardMaterial>)> + '_ {
@@ -269,12 +286,14 @@ pub fn fly(
             ShellKind::Rocket => (0.0, ROCKET.1),
             ShellKind::Grenade => (GRENADE.1, GRENADE.2),
             ShellKind::Glob => (GLOB.0, 8.0),
+            ShellKind::Cannon => (CANNON.1, CANNON.2),
         };
         let blast = |at: Vec3, s: &Shell| {
             let (radius, push, splat) = match s.kind {
                 ShellKind::Rocket => (ROCKET.2, settings.blast_push, false),
                 ShellKind::Grenade => (GRENADE.3, settings.blast_push, false),
                 ShellKind::Glob => (GLOB.1, 4.0, true),
+                ShellKind::Cannon => (CANNON.3, settings.blast_push, false),
             };
             Blast { at, radius, damage: s.owner.damage, push, by: s.owner.by, spares: Some(s.owner.side.firing(settings.friendly_fire)), splat }
         };

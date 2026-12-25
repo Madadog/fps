@@ -228,6 +228,8 @@ impl Sound {
             Kind::Jeep => Some((Sound::EngineJeep, 0.5, 1.3)),
             Kind::Motorcycle => Some((Sound::EngineMotorcycle, 0.55, 1.3)),
             Kind::Arthropod => Some((Sound::EngineArthropod, 0.7, 0.9)),
+            // (The jeep's, much bigger and slower.)
+            Kind::Tank => Some((Sound::EngineJeep, 0.3, 0.6)),
             Kind::Helicopter | Kind::Skateboard => None,
         }
     }
@@ -670,11 +672,12 @@ enum Loop {
 }
 
 impl Loop {
-    const ALL: [(Loop, Sound); 11] = [
+    const ALL: [(Loop, Sound); 12] = [
         (Loop::Engine(Kind::Sedan), Sound::EngineSedan),
         (Loop::Engine(Kind::Jeep), Sound::EngineJeep),
         (Loop::Engine(Kind::Motorcycle), Sound::EngineMotorcycle),
         (Loop::Engine(Kind::Arthropod), Sound::EngineArthropod),
+        (Loop::Engine(Kind::Tank), Sound::EngineJeep),
         (Loop::Skid, Sound::Skid),
         (Loop::Rotor, Sound::Rotor),
         (Loop::Board, Sound::BoardHum),
@@ -927,8 +930,8 @@ fn loops(
         }
         let Some(sink) = sink else { continue };
         // (The skateboard's wheels scrape rather than squeal; the
-        // arthropod's feet don't skid.)
-        let skids = driving.kind.filter(|k| !matches!(k, Kind::Helicopter | Kind::Skateboard | Kind::Arthropod));
+        // arthropod's feet don't skid, nor the tank's tracks.)
+        let skids = driving.kind.filter(|k| !matches!(k, Kind::Helicopter | Kind::Skateboard | Kind::Arthropod | Kind::Tank));
         // (How loud, how fast.)
         let (volume, speed) = match kind {
             Loop::Engine(kind) => match revving(*kind, driving.rev).filter(|_| driving.kind == Some(*kind) && driving.running) {
@@ -1184,7 +1187,9 @@ mod tests {
         assert!(Stuff::ALL.iter().all(|s| seen.insert(Sound::thud(*s).file())));
         // Whatever breaks breaks with a sound of its own.
         assert!(Stuff::ALL.iter().filter(|s| s.strength().is_some()).all(|s| seen.insert(Sound::broken(*s).file())));
-        assert!(Kind::ALL.iter().filter_map(|k| Sound::engine(*k)).all(|e| seen.insert(e.0.file())));
+        // (The tank's is the jeep's, played slower.)
+        let own = |k: &&Kind| **k != Kind::Tank;
+        assert!(Kind::ALL.iter().filter(own).filter_map(|k| Sound::engine(*k)).all(|e| seen.insert(e.0.file())));
         assert_eq!(seen.len(), 7 + 4 + 4);
         // Each engine has its loop, heard only driving its own kind;
         // higher and louder revving.

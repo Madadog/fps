@@ -656,7 +656,7 @@ fn each_wheel_turns_as_it_rolls_spins_or_is_held() {
     run(&mut v, &mut world, AHEAD, 3.0);
     run(&mut v, &mut world, NOTHING, 0.5);
     let rate = v.speed() / 0.34;
-    assert!(v.speed() > 8.0 && v.spins.iter().all(|s| (s - rate).abs() < 0.05 * rate), "{:?} at {} m/s", v.spins, v.speed());
+    assert!(v.speed() > 8.0 && v.spins[..4].iter().all(|s| (s - rate).abs() < 0.05 * rate), "{:?} at {} m/s", v.spins, v.speed());
     let before = v.rolled;
     run(&mut v, &mut world, NOTHING, 0.1);
     assert!((0..4).all(|k| v.rolled[k] > before[k] + 0.05 * rate), "{:?} from {before:?}", v.rolled);
@@ -684,7 +684,7 @@ fn each_wheel_turns_as_it_rolls_spins_or_is_held() {
     v.pos.y += 30.0;
     world.put(&mut v);
     run(&mut v, &mut world, NOTHING, 0.2);
-    assert!(!v.grounded && rate > 10.0 && v.spins.iter().all(|s| *s > 0.8 * rate), "{:?} from {rate}", v.spins);
+    assert!(!v.grounded && rate > 10.0 && v.spins[..4].iter().all(|s| *s > 0.8 * rate), "{:?} from {rate}", v.spins);
 }
 
 #[test]
@@ -858,7 +858,7 @@ fn chauffeur(v: &mut Vehicle, rig: &mut Rig, to: Option<Vec3>, a: &mut Autopilot
 fn creatures_drive_each_kind_where_they_mean_to_and_stop_there() {
     // Off behind it and to its right (the helicopter's further: it's
     // got to take off and land).
-    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod] {
+    for kind in [Kind::Motorcycle, Kind::Sedan, Kind::Jeep, Kind::Helicopter, Kind::Arthropod, Kind::Tank] {
         let mut rig = floor(Vec::new());
         let mut v = Vehicle::new(kind, Vec3::ZERO, Quat::IDENTITY);
         let to = Vec3::new(40.0, 0.0, 30.0) * if kind == Kind::Helicopter { 2.0 } else { 1.0 };
@@ -1468,9 +1468,8 @@ fn overlap(a: &[Vec2; 3], b: &[Vec2; 3]) -> bool {
 fn nothing_in_the_models_is_drawn_twice() {
     // Faces in one plane, facing one way (glass both ways, as it's
     // drawn), overlapping: they'd flicker.
-    let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
     let mut wrong = Vec::new();
-    for (kind, build) in Kind::ALL.into_iter().zip(builds) {
+    for (kind, build) in Kind::ALL.into_iter().zip(BUILDS) {
         let mut tris: Vec<[Vec3; 3]> = Vec::new();
         for part in build() {
             for (k, layer) in part.layers.iter().enumerate() {
@@ -1581,6 +1580,10 @@ fn shots_and_crashes_wear_a_vehicle_down_and_a_burning_one_burns_down() {
         flashes: Vec::new(),
         gun: 0,
         reload: 0.0,
+        loading: 0.0,
+        links: Vec::new(),
+        insides: Vec::new(),
+        laid: None,
         look: Kind::Sedan as usize,
         crew: Vec::new(),
         player: None,
@@ -2519,8 +2522,7 @@ fn stepping_onto_a_skateboard_the_head_turns_round_only_as_they_do() {
 /// not the seats, the floor and the dashboard, which whoever's in it
 /// sits up against).
 fn in_the_way(kind: Kind, side: f32, row: usize, open: f32, over: f32) -> Vec<[Vec3; 3]> {
-    let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
-    let parts = builds[kind as usize]();
+    let parts = BUILDS[kind as usize]();
     let mut doors: Vec<f32> = parts.iter().filter(|p| p.role == Role::Door(side)).map(|p| p.pivot.z).collect();
     doors.sort_by(f32::total_cmp);
     let opened = doors.get(row).or(doors.first()).copied();
@@ -2588,7 +2590,9 @@ fn the_way_in_and_out_goes_through_the_doorway() {
                     let label = format!("{kind:?} {}, side {side}, {label}", place.name);
                     assert_eq!(v.way_in(stand), Some(side), "{label}");
                     let mut b = Boarding::new(&v, k, stand, stand + Vec3::Y * EYE, v.yaw() + 0.4 * side, door, out);
-                    assert!(b.count >= 3 && b.total() < 2.2, "{label}: {} moments, {} s", b.count, b.total());
+                    // (The tank's further to go round, and up.)
+                    let long = if kind.tracked() { 2.5 } else { 2.2 };
+                    assert!(b.count >= 3 && b.total() < long, "{label}: {} moments, {} s", b.count, b.total());
                     let frames = (b.total() * 60.0).ceil() as usize;
                     let mut last: Option<Seat> = None;
                     // (The head's furthest into anything, and where.)
@@ -2968,9 +2972,8 @@ fn the_clutch_goes_down_for_each_change_of_gear_with_the_left_foot_on_it() {
         assert!(v.cab.clutch < 0.01 && v.cab.knob.distance(GATE[1]) < 1e-3, "{kind:?} {:?}", v.cab);
     }
     // Their models have it, left of the brake; the helicopter's two only.
-    let builds: [fn() -> Vec<Part>; 6] = [motorcycle, sedan, jeep, helicopter, arthropod, skateboard];
     for (kind, pedals) in [(Kind::Sedan, 3), (Kind::Jeep, 3), (Kind::Helicopter, 2), (Kind::Motorcycle, 0)] {
-        let parts = builds[kind as usize]();
+        let parts = BUILDS[kind as usize]();
         assert_eq!(parts.iter().filter(|p| matches!(p.role, Role::Pedal(_))).count(), pedals, "{kind:?}");
         if let Some(clutch) = parts.iter().find(|p| p.role == Role::Pedal(2)) {
             assert!(clutch.pivot.x < kind.spec().pedal_hinge(0).x - 0.1 && clutch.pivot == kind.spec().pedal_hinge(2));
@@ -3277,13 +3280,13 @@ fn the_motorcycle_leans_on_its_stand_parked_and_its_levers_fork_and_swingarm_go_
     // they go.
     let rear = Vec3::new(0.0, MOTORCYCLE.wheel.0, MOTORCYCLE.wheels[1].1);
     for (travel, shown) in [(0.05f32, 0.05f32), (-0.08, -0.08), (0.3, SPRUNG.1), (-REACH_DOWN, -SPRUNG.0)] {
-        v.travel = [travel; 4];
+        v.travel = [travel; WHEELS];
         assert!((v.hub(0).y - AXLE.y - shown).abs() < 1e-5 && (v.hub(1).y - rear.y - shown).abs() < 1e-5, "{travel}");
         assert!((v.hub(0) - AXLE).cross(HEAD - AXLE).length() < 1e-5);
         assert!(v.on(Role::Fork, AXLE).distance(v.hub(0)) < 1e-4 && v.on(Role::Swingarm, rear).distance(v.hub(1)) < 1e-4, "{travel}");
     }
     // As shown: the wheel and the fork where they are.
-    w.get_mut::<Ride>(e).unwrap().v.travel = [0.06; 4];
+    w.get_mut::<Ride>(e).unwrap().v.travel = [0.06; WHEELS];
     frame(&mut w, &[]);
     let ride = w.get::<Ride>(e).unwrap();
     let hub = ride.v.hub(0);
@@ -3336,7 +3339,7 @@ fn the_motorcycle_has_its_lamps_its_dials_on_its_bars_and_nothing_in_its_tyres_w
         wa + (wb - wa) * ((round - a) / (b - a)).clamp(0.0, 1.0)
     };
     for (travel, steer) in [(-SPRUNG.0, -1.0), (0.0, 0.0), (SPRUNG.1, 1.0), (SPRUNG.1, -1.0), (-SPRUNG.0, 1.0), (SPRUNG.1, 0.0)] {
-        (v.travel, v.steer) = ([travel; 4], steer);
+        (v.travel, v.steer) = ([travel; WHEELS], steer);
         let wheels = [(v.hub(0), v.control(Role::Bars).unwrap().1), (v.hub(1), Quat::IDENTITY)];
         for part in &parts {
             let placed = v.placed(part.role, part.pivot);
@@ -4067,7 +4070,7 @@ fn parking_drops_them_over_what_is_in_the_way() {
     for i in -45..=45 {
         for j in -45..=45 {
             let at = Vec3::new(i as f32, 0.0, j as f32);
-            tris.extend(block(at - Vec3::new(0.4, 0.0, 0.4), at + Vec3::new(0.4, 0.3, 0.4)));
+            tris.extend(block(at - Vec3::new(0.45, 0.0, 0.45), at + Vec3::new(0.45, 0.3, 0.45)));
         }
     }
     let mut world = floor(tris).world;
@@ -4941,7 +4944,7 @@ fn a_car_driven_through_a_doorway_of_warps_drives_on_from_the_other_end() {
     let (_, speed, spins) = through.expect("went through");
     assert!(speed > 8.0 && v.pos.x > 99.0 && v.pos.z.abs() < 1.0, "{speed} {}", v.pos);
     assert!((v.speed() - speed).abs() < 1.0 && v.ahead().distance(Vec3::X) < 0.02, "going {} ({}) after {speed}", v.speed(), v.ahead());
-    assert!(v.crash < CRASH_SAFE * 0.3 && v.spins.iter().zip(spins).all(|(s, was)| (s - was).abs() < 3.0 && s.abs() > 5.0), "crash {} spins {:?} from {spins:?}", v.crash, v.spins);
+    assert!(v.crash < CRASH_SAFE * 0.3 && v.spins.iter().zip(spins).take(4).all(|(s, was)| (s - was).abs() < 3.0 && s.abs() > 5.0), "crash {} spins {:?} from {spins:?}", v.crash, v.spins);
     run(&mut v, &mut world, AHEAD, 2.0);
     assert!(v.grounded && v.pos.x > 120.0 && v.pos.z.abs() < 1.0 && v.ahead().distance(Vec3::X) < 0.05, "{} heading {}", v.pos, v.ahead());
     assert!(v.frame == Frame::LEVEL && v.pos.y.abs() < 0.1, "{:?} at {}", v.frame, v.pos);
@@ -5282,4 +5285,361 @@ fn a_parked_ones_model_is_left_as_it_is_from_frame_to_frame() {
         let again = before.iter().zip(&after).filter(|(a, b)| a != b).count();
         assert!(before.len() > 10 && again == 0, "{kind:?}: {again} of {} placed again", before.len());
     }
+}
+
+// --- the tank
+
+#[test]
+fn the_tank_turns_on_the_spot_by_its_tracks_and_keeps_its_heading_without_them() {
+    let mut world = floor(Vec::new());
+    let mut v = Vehicle::new(Kind::Tank, Vec3::ZERO, Quat::IDENTITY);
+    run(&mut v, &mut world, NOTHING, 1.0);
+    assert!(v.grounded && v.pos.y.abs() < 0.03 && v.vel.length() < 0.02, "settled at {} going {}", v.pos, v.vel);
+    // Away heavily, straight, up to its top speed.
+    run(&mut v, &mut world, AHEAD, 1.0);
+    assert!((1.0..6.0).contains(&v.speed()), "{} m/s after a second", v.speed());
+    run(&mut v, &mut world, AHEAD, 9.0);
+    assert!((v.speed() - TANK.top).abs() < 0.1 * TANK.top && v.pos.x.abs() < 0.1 && v.gear == 4, "{} m/s in {} at {}", v.speed(), v.gear, v.pos);
+    // Asked to turn, it does, going ahead or backing up, the same way
+    // round; let be, it goes straight.
+    run(&mut v, &mut world, Controls { steer: 1.0, ..AHEAD }, 2.0);
+    assert!(heading(&v) < -0.6, "heading {}", heading(&v));
+    run(&mut v, &mut world, NOTHING, 6.0);
+    run(&mut v, &mut world, BRAKE, 2.0);
+    let before = heading(&v);
+    run(&mut v, &mut world, Controls { steer: 1.0, ..BRAKE }, 1.0);
+    assert!(v.speed() < -2.0 && wrap(heading(&v) - before) < -0.3, "backing at {}, turned {}", v.speed(), wrap(heading(&v) - before));
+    run(&mut v, &mut world, NOTHING, 4.0);
+    // Stood still: round on the spot, one track ahead and one back, no
+    // sliding to be seen; and still again when it's let go.
+    let (at, before) = (v.pos, heading(&v));
+    let (rolled, mut slide) = (v.rolled, 0.0f32);
+    for _ in 0..(2.0 / DT) as usize {
+        world.frame(&mut v, Controls { steer: -1.0, ..NOTHING }, true);
+        slide = slide.max(v.slide);
+    }
+    let round = wrap(heading(&v) - before);
+    assert!((1.2..2.2).contains(&round) && v.pos.distance(at) < 0.15, "turned {round}, {} m off", v.pos.distance(at));
+    let run_on = [MIDDLE, MIDDLE + 1].map(|k| v.rolled[k] - rolled[k]);
+    assert!(run_on[0] < -2.0 && run_on[1] > 2.0 && (run_on[0] + run_on[1]).abs() < 0.3, "tracks run {run_on:?}");
+    assert!(slide < 1.5, "sliding at {slide} m/s");
+    run(&mut v, &mut world, NOTHING, 1.0);
+    let (at, before) = (v.pos, heading(&v));
+    run(&mut v, &mut world, NOTHING, 1.0);
+    assert!(v.pos.distance(at) < 0.01 && (heading(&v) - before).abs() < 0.005, "went on turning");
+}
+
+/// Flat ground with a round pit in it, `r` across the middle to its edge
+/// and `deep` in the middle, its sides as steep as a crater's: steepest
+/// halfway up.
+fn pit(r: f32, deep: f32) -> Rig {
+    let n = 24;
+    let level = |t: f32| -deep * (0.5 + 0.5 * (PI * t.min(1.0)).cos());
+    let rings: Vec<f32> = (0..=8).map(|k| k as f32 / 8.0).chain([40.0]).collect();
+    let at = |t: f32, k: usize| {
+        let a = TAU * k as f32 / n as f32;
+        Vec3::new(t * r * a.cos(), level(t), t * r * a.sin())
+    };
+    let mut tris = Vec::new();
+    for pair in rings.windows(2) {
+        for k in 0..n {
+            let (a, b, c, d) = (at(pair[0], k), at(pair[1], k), at(pair[1], k + 1), at(pair[0], k + 1));
+            tris.extend([[a, c, b], [a, d, c]]);
+        }
+    }
+    Rig::new(tris.into_iter().filter(|t| (t[1] - t[0]).cross(t[2] - t[0]).length() > 1e-6).collect())
+}
+
+#[test]
+fn the_tank_climbs_steep_ground_steps_and_out_of_craters() {
+    // From a standstill, up what the jeep's wheels spin on.
+    let climb = |kind: Kind, degrees: f32| {
+        let mut world = floor(slope(degrees));
+        let mut v = Vehicle::new(kind, Vec3::new(0.0, 0.0, -1.0), Quat::IDENTITY);
+        run(&mut v, &mut world, AHEAD, 8.0);
+        v.pos.y
+    };
+    assert!(climb(Kind::Tank, 45.0) > 8.0 && climb(Kind::Jeep, 45.0) < 5.0, "up 45°: {} m, the jeep {} m", climb(Kind::Tank, 45.0), climb(Kind::Jeep, 45.0));
+    // Stopped on it, it stays; and turns there without sliding off.
+    let mut world = floor(slope(35.0));
+    let rise = 35f32.to_radians().tan();
+    let mut v = Vehicle::new(Kind::Tank, Vec3::new(0.0, 45.0 * rise + 0.6, -50.0), Quat::from_rotation_x(35f32.to_radians()));
+    run(&mut v, &mut world, NOTHING, 1.5);
+    let at = v.pos;
+    run(&mut v, &mut world, NOTHING, 2.0);
+    assert!(v.pos.distance(at) < 0.05, "crept {} m", v.pos.distance(at));
+    run(&mut v, &mut world, Controls { steer: 1.0, ..NOTHING }, 2.0);
+    assert!(v.pos.distance(at) < 1.0 && heading(&v) < -0.8 && v.grounded, "{} m off, heading {}", v.pos.distance(at), heading(&v));
+    // Up a step as high as its wheels.
+    let mut world = floor(block(Vec3::new(-20.0, -1.0, -60.0), Vec3::new(20.0, 0.6, -6.0)));
+    let mut v = Vehicle::new(Kind::Tank, Vec3::ZERO, Quat::IDENTITY);
+    run(&mut v, &mut world, AHEAD, 6.0);
+    assert!((v.pos.y - 0.6).abs() < 0.1 && v.pos.z < -12.0, "at {}", v.pos);
+    // Out of a pit such as its own shells leave (deeper than they do),
+    // whichever way it lies in it, ahead and backing out.
+    for (turn, c) in [(0.0, AHEAD), (0.7, AHEAD), (0.0, BRAKE)] {
+        let mut world = pit(5.0, 2.6);
+        let mut v = Vehicle::new(Kind::Tank, Vec3::new(0.0, -2.2, 0.0), Quat::from_rotation_y(turn));
+        run(&mut v, &mut world, NOTHING, 1.0);
+        assert!(v.pos.y < -1.2, "never in it: at {}", v.pos);
+        run(&mut v, &mut world, c, 6.0);
+        assert!(v.pos.y > -0.1 && v.pos.xz().length() > 8.0 && v.up().y > 0.99, "still in it at {}", v.pos);
+    }
+}
+
+#[test]
+fn the_tank_shoves_cars_and_crates_out_of_its_way() {
+    let mut world = floor(Vec::new());
+    let mut two = [Vehicle::new(Kind::Tank, Vec3::ZERO, Quat::IDENTITY), Vehicle::new(Kind::Sedan, Vec3::new(0.4, 0.0, -9.0), Quat::from_rotation_y(FRAC_PI_2))];
+    world.frames(&mut two, NOTHING, 0.3);
+    let cube = world.physics.add(physics::Shape::Box(Vec3::ONE), physics::Stuff::Crate, Vec3::new(-0.6, 0.5, -5.0), Quat::IDENTITY);
+    // (The one driven on, the other let be.)
+    for _ in 0..(5.0 / DT) as usize {
+        for v in &mut two {
+            v.begin(NOTHING);
+        }
+        let water = world.world.water;
+        world.physics.step_with(DT, |p, h| {
+            two[0].step(p, water, AHEAD, true, h);
+            two[1].step(p, water, NOTHING, false, h);
+        });
+        for v in &mut two {
+            v.follow(&world.physics);
+        }
+    }
+    let crate_at = world.physics.pose(cube).expect("there").0;
+    assert!(two[0].pos.z < -22.0 && two[0].speed() > 5.0, "held up at {} going {}", two[0].pos, two[0].speed());
+    assert!(two[1].pos.distance(Vec3::new(0.4, 0.0, -9.0)) > 5.0 && crate_at.distance(Vec3::new(-0.6, 0.5, -5.0)) > 3.0, "the car at {}, the crate at {crate_at}", two[1].pos);
+}
+
+#[test]
+fn the_tanks_tracks_lie_round_its_wheels_and_run_as_it_goes() {
+    let mut world = floor(Vec::new());
+    let mut v = Vehicle::new(Kind::Tank, Vec3::ZERO, Quat::IDENTITY);
+    run(&mut v, &mut world, NOTHING, 1.0);
+    // Its links evenly round, end to end, on the ground and under the
+    // guards; as many to a side.
+    let lie = |v: &Vehicle| belts(v).into_iter().map(|t| v.pos + v.rot * t.translation).collect::<Vec<_>>();
+    let links = lie(&v);
+    let (left, right) = links.split_at(links.len() / 2);
+    for side in [left, right] {
+        assert!(side.iter().all(|p| (p.x.abs() - 1.08).abs() < 0.02 && (0.0..1.1).contains(&p.y)), "{side:?}");
+        for k in 0..side.len() {
+            let far = side[k].distance(side[(k + 1) % side.len()]);
+            assert!((0.16..0.25).contains(&far), "{far} m from link {k} to the next");
+        }
+        assert!(side.iter().filter(|p| p.y < 0.06).count() >= 14, "on the ground: {side:?}");
+    }
+    // Going, those on the ground stay where they are on it, and those on
+    // top go twice as fast.
+    run(&mut v, &mut world, AHEAD, 2.0);
+    let (before, at) = (lie(&v), v.pos);
+    world.frame(&mut v, AHEAD, true);
+    let (after, went) = (lie(&v), at.distance(v.pos));
+    // (Each to the nearest: a link further on's the same.)
+    let moved = |p: Vec3| after.iter().map(|q| *q - p).min_by(|a, b| a.length().total_cmp(&b.length())).unwrap();
+    for p in &before {
+        if p.y < 0.06 && (p.z - at.z).abs() < 1.5 {
+            assert!(moved(*p).length() < went * 0.25, "slid {} as it went {went}", moved(*p));
+        }
+    }
+    assert!(went > 0.05, "went {went}");
+    // (No others have any.)
+    assert!(Kind::ALL.iter().filter(|k| !k.tracked()).all(|k| belts(&Vehicle::new(*k, Vec3::ZERO, Quat::IDENTITY)).is_empty()));
+}
+
+/// The player at the wheel of a tank, in `extra`, looking `yaw` and
+/// `pitch`, its shells flying and bursting.
+fn in_a_tank(yaw: f32, pitch: f32, extra: Vec<[Vec3; 3]>) -> (World, Entity) {
+    let (mut w, e) = by_a(Kind::Tank, -2.0, 0.4, extra);
+    w.insert_resource(crate::explosives::ShellAssets::blank());
+    w.insert_resource(crate::explosives::Blasts::default());
+    frame(&mut w, &[KeyCode::KeyE]);
+    assert!(w.resource::<Driving>().vehicle == Some(e), "not in it");
+    until_done(&mut w, &[]);
+    let mut p = w.resource_mut::<Player>();
+    (p.yaw, p.pitch) = (yaw, pitch);
+    (w, e)
+}
+
+/// Frames of `w` with the shells in it flying: what bursts, where and when.
+fn firing(w: &mut World, held: &[KeyCode], n: usize) -> Vec<(usize, crate::explosives::Blast)> {
+    use bevy::ecs::system::RunSystemOnce;
+    let mut burst = Vec::new();
+    for k in 0..n {
+        frame(w, held);
+        w.run_system_once(crate::explosives::fly).unwrap();
+        burst.extend(w.resource_mut::<crate::explosives::Blasts>().0.drain(..).map(|b| (k, b)));
+    }
+    burst
+}
+
+#[test]
+fn the_tanks_turret_comes_round_to_where_its_driver_looks_as_fast_as_it_turns() {
+    // Looking behind it to the left, and a little up.
+    let (mut w, e) = in_a_tank(2.4, 0.2, Vec::new());
+    let aim = |w: &World| w.get::<Ride>(e).unwrap().v.aim;
+    let (mut was, mut frames_on) = (aim(&w), 0);
+    // (At the sky: straight at it, not over it for how far a shell'd drop.)
+    let there = |aim: Vec2| (aim.x - 2.4).abs() < 0.02 && (aim.y - 0.2).abs() < 0.02;
+    while !there(aim(&w)) {
+        frame(&mut w, &[]);
+        let now = aim(&w);
+        assert!(now.x >= was.x - 1e-4 && now.x - was.x < LAYING.2 / 60.0 + 1e-4 && (now.y - was.y).abs() < LAYING.3 / 60.0 + 1e-4, "from {was} to {now}");
+        (was, frames_on) = (now, frames_on + 1);
+        assert!(frames_on < 200, "never round: {was}");
+    }
+    assert!(frames_on as f32 / 60.0 > 2.4 / LAYING.2 * 0.9, "round in {frames_on} frames");
+    // The short way on past straight behind; no further up or down than
+    // its gun goes; the view where it's looked, not turned with the hull.
+    w.resource_mut::<Player>().yaw = -2.6;
+    frames(&mut w, &[], 90);
+    assert!((wrap(aim(&w).x + 2.6)).abs() < 0.03, "{}", aim(&w));
+    for (pitch, y) in [(1.3, LAYING.1), (-1.3, LAYING.0)] {
+        w.resource_mut::<Player>().pitch = pitch;
+        frames(&mut w, &[], 90);
+        assert!((aim(&w).y - y).abs() < 0.07, "looking {pitch}: {}", aim(&w));
+    }
+    {
+        let mut ride = w.get_mut::<Ride>(e).unwrap();
+        ride.v.rot = Quat::from_rotation_y(0.5);
+    }
+    frame(&mut w, &[]);
+    assert!((w.resource::<Player>().yaw + 2.6).abs() < 1e-3, "the view turned to {}", w.resource::<Player>().yaw);
+    // It stays as it's left once they're out.
+    let left = aim(&w);
+    frame(&mut w, &[KeyCode::KeyE]);
+    until_done(&mut w, &[]);
+    frames(&mut w, &[], 30);
+    assert!(w.resource::<Driving>().vehicle.is_none() && aim(&w).distance(left) < 0.05, "{left}, then {}", aim(&w));
+}
+
+#[test]
+fn the_tanks_shell_bursts_where_it_was_aimed_and_the_next_waits_for_it_to_load() {
+    // A wall 90 m off, a little to the left; aimed high up on it, and low
+    // (its gun near enough level).
+    for pitch in [0.1, 0.0] {
+        bursts_where_aimed(pitch);
+    }
+}
+
+fn bursts_where_aimed(pitch: f32) {
+    let wall = block(Vec3::new(-60.0, 0.0, -91.0), Vec3::new(60.0, 40.0, -90.0));
+    let (mut w, e) = in_a_tank(0.2, pitch, wall);
+    frames(&mut w, &[], 60);
+    let (eye, dir) = w.resource::<Player>().sight();
+    let at = eye + dir * ((90.0 + eye.z) / -dir.z);
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    let burst = firing(&mut w, &[], 1);
+    assert!(burst.is_empty());
+    let ride = w.get::<Ride>(e).unwrap();
+    assert!(ride.loading > CANNON.0 - 0.1 && ride.v.recoil > 0.2 && ride.flashes[1].1 > 0.0, "loading {}", ride.loading);
+    let burst = firing(&mut w, &[], 90);
+    let [(k, blast)] = burst[..] else { panic!("{burst:?}") };
+    assert!(blast.at.distance(at) < 0.5 && blast.radius > crate::explosives::ROCKET.2 && !blast.splat, "burst at {}, aimed at {at}", blast.at);
+    assert!((40..80).contains(&k), "after {k} frames");
+    assert!(blast.by == Who::Player && w.get::<Ride>(e).unwrap().v.recoil < 0.01);
+    // Held, the next goes as soon as it's loaded: one each time.
+    let more = firing(&mut w, &[], (CANNON.0 * 60.0 * 2.0) as usize);
+    assert_eq!(more.len(), 2, "{more:?}");
+}
+
+#[test]
+fn what_the_tank_fires_starts_clear_of_its_own_barrel_however_thats_laid_and_it_goes() {
+    // Standing, backing up looking ahead, and driving on looking back.
+    for (yaw, keys) in [(0.0, &[][..]), (0.0, &[KeyCode::KeyS][..]), (PI, &[KeyCode::KeyW][..])] {
+        let (mut w, e) = in_a_tank(yaw, 0.0, Vec::new());
+        frames(&mut w, &[], 180);
+        for pitch in [-0.08, -0.04, -0.02, 0.0, 0.02, 0.04, 0.08, 0.2] {
+            w.resource_mut::<Player>().pitch = pitch;
+            frames(&mut w, keys, 20);
+            for k in 0..2 {
+                let (from, way) = w.get::<Ride>(e).unwrap().v.muzzle(k);
+                let hit = w.resource_mut::<CollisionWorld>().ray_breaking(from, from + way * 4.0, Vec3::ZERO);
+                assert!(hit.is_none(), "gun {k}, looking {yaw} and {pitch}, {keys:?}: met {} m on", hit.unwrap().t * 4.0);
+            }
+        }
+    }
+}
+
+#[test]
+fn the_tanks_shell_goes_off_on_this_side_of_a_wall_its_barrel_is_through() {
+    // Right up against a wall: its gun through it.
+    let (mut w, _) = in_a_tank(0.0, 0.0, block(Vec3::new(-9.0, 0.0, -3.0), Vec3::new(9.0, 5.0, -2.7)));
+    w.resource_mut::<ButtonInput<MouseButton>>().press(MouseButton::Left);
+    let burst = firing(&mut w, &[], 6);
+    assert!(matches!(burst[..], [(_, b)] if (b.at.z + 2.5).abs() < 0.3), "{burst:?}");
+}
+
+#[test]
+fn the_tanks_machine_gun_fires_beside_its_cannon() {
+    let (mut w, e) = in_a_tank(0.0, 0.0, Vec::new());
+    let mut shots = 0;
+    for _ in 0..60 {
+        let was = w.get::<Ride>(e).unwrap().reload;
+        frame(&mut w, &[KeyCode::Space]);
+        let ride = w.get::<Ride>(e).unwrap();
+        shots += (ride.reload > was) as usize;
+        assert!(ride.loading == 0.0 && ride.gun == 0 && !ride.controls.handbrake);
+    }
+    assert!((8..=11).contains(&shots), "{shots} shots in a second");
+}
+
+#[test]
+fn a_creature_in_the_tank_shells_those_far_off_and_guns_down_those_near() {
+    let (mut w, e) = by_a(Kind::Tank, 8.0, 8.0, Vec::new());
+    let who = walker_by(&mut w, (-2.0, 0.4), e, true);
+    let mut frames_in = 0;
+    while !(brain(&mut w, who).vehicle == Some(e) && w.get::<Ride>(e).unwrap().crew.iter().any(|c| c.boarding.is_none())) {
+        frame(&mut w, &[]);
+        frames_in += 1;
+        assert!(frames_in < 300, "never in");
+    }
+    for (off, shells) in [(40.0, true), (8.0, false)] {
+        let target = Vec3::new(3.0, 1.0, -off);
+        {
+            let mut b = brain(&mut w, who);
+            b.alert(Who::Player);
+            b.focus = Some(target);
+        }
+        w.resource_mut::<crate::enemies::Attacks>().0.clear();
+        frames(&mut w, &[], 260);
+        let fired = std::mem::take(&mut w.resource_mut::<crate::enemies::Attacks>().0);
+        let shelled: Vec<(Vec3, Vec3)> = fired
+            .iter()
+            .filter_map(|(_, _, a)| match a {
+                crate::enemies::Attack::Shell { kind: ShellKind::Cannon, from, vel, .. } => Some((*from, *vel)),
+                _ => None,
+            })
+            .collect();
+        if shells {
+            assert!((1..=2).contains(&shelled.len()) && shelled.len() == fired.len(), "{} m off: {fired:?}", off);
+            for (from, vel) in shelled {
+                // (Where it is as it goes by them, fallen as it goes.)
+                let t = (target - from).dot(vel) / vel.length_squared();
+                let by = from + vel * t - Vec3::Y * (0.5 * crate::explosives::CANNON.1 * t * t);
+                assert!(by.distance(target) < 2.5, "went by at {by}");
+            }
+        } else {
+            assert!(shelled.is_empty() && fired.len() >= 6, "{off} m off: {} shells of {} shots", shelled.len(), fired.len());
+        }
+    }
+}
+
+#[test]
+fn the_tank_takes_far_more_than_the_sedan_and_blows_up_like_it() {
+    // As many rockets as it takes.
+    let settings = PlayerSettings::default();
+    let rockets = |kind: Kind| {
+        let (mut w, e) = wearing_a(kind, 1.0, false, Vec3::new(60.0, 0.8, 0.0));
+        let mut n = 0;
+        while w.get::<Ride>(e).unwrap().health > 0.0 {
+            w.get_mut::<Ride>(e).unwrap().harm(settings.rocket_damage * 1.5, &settings);
+            n += 1;
+            assert!(n < 1000);
+        }
+        n
+    };
+    let (sedan, tank) = (rockets(Kind::Sedan), rockets(Kind::Tank));
+    assert!(tank > sedan * 3 && tank < 40, "{tank} for the tank, {sedan} for the sedan");
 }

@@ -113,6 +113,7 @@ pub(super) fn rim_out(kind: Kind) -> f32 {
         Kind::Motorcycle => BIKE_DISC,
         Kind::Sedan => h - 0.008,
         Kind::Jeep => h - 0.035,
+        Kind::Tank => 0.167,
         _ => 0.0,
     }
 }
@@ -129,6 +130,9 @@ pub(super) fn wheel(kind: Kind, back: bool) -> (Shape, Shape) {
     let (mut tyre, mut rim) = (Shape::default(), Shape::default());
     if kind == Kind::Motorcycle {
         return bike_wheel(back);
+    }
+    if kind == Kind::Tank {
+        return road_wheel();
     }
     if kind == Kind::Sedan {
         // The tyre, its shoulders rounded off, round a steel wheel, a plain
@@ -389,8 +393,19 @@ pub enum Role {
     /// The arthropod's: a stick in its cab (0 the left, that it walks by;
     /// 1 the right, that turns it), leaning on its foot as it's pushed; a
     /// turret (0 the left, 1 the right) on its ball, turned as it aims.
+    /// (The tank's tillers are sticks too.)
     Stick(usize),
     Turret(usize),
+    /// The tank's: its turret, coming round on its ring as it aims; its
+    /// gun's mount, raised and lowered in that, and the gun in that, thrown
+    /// back as it fires; the hatch in the turret's roof; a wheel at an end
+    /// of a track (0 the left's in front, 1 the right's, 2 and 3 those
+    /// behind), turned by it.
+    Tower,
+    Gun,
+    Barrel,
+    Hatch,
+    Sprocket(usize),
 }
 
 /// What a lamp is for: when it's lit ([`Ride::shines`]). Unlit, its lens
@@ -3232,7 +3247,7 @@ pub(super) const DRAWN: Livery = Livery {
 /// own paint; where its looks are among the kinds'.
 pub(super) const DRAWN_ONE_IN: usize = 100;
 pub(super) const DRAWN_PAINT: usize = 10;
-pub(super) const DRAWN_LOOKS: usize = 6;
+pub(super) const DRAWN_LOOKS: usize = Kind::ALL.len();
 
 /// The arthropod, as it usually is.
 pub(super) fn arthropod() -> Vec<Part> {
