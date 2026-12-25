@@ -94,7 +94,10 @@ pub struct Part;
 /// A building standing in the world: from where to where it reaches, the
 /// entities that draw it in full and from afar, whether it's shown in
 /// full, its lightmap, and which of the collision world's triangles, its
-/// panes and the world's lamps are its own.
+/// panes and the world's lamps are its own; what its walls are made of;
+/// and the bites taken out of it (each with a point of it that was in the
+/// open, and the cut it was, to be taken back by, or 0), to be taken again
+/// out of it when it's built again: `bitten`, once they have been.
 pub struct Stood {
     pub bounds: (Vec3, Vec3),
     pub full: Vec<Entity>,
@@ -104,6 +107,14 @@ pub struct Stood {
     pub solid: Vec<Range<u32>>,
     pub panes: Range<u32>,
     pub lamps: Range<u32>,
+    pub mat: Mat,
+    pub bites: Vec<(u32, procedural::carve::Bite, Vec3)>,
+    pub bitten: bool,
+}
+
+/// What a building's walls are made of, for the most part.
+fn walls_of(building: Option<&Building>) -> Mat {
+    building.and_then(|b| b.looks.first()).map_or(Mat::Brick, |l| l.outside.mat)
 }
 
 /// The world's buildings, in the order the world has them.
@@ -136,7 +147,7 @@ pub fn stand(world: &mut procedural::World, collision: &mut CollisionWorld, comm
     for (k, built) in world.built.iter_mut().enumerate() {
         let (full, far, lightmap) = draw(false, built, commands, meshes, images, assets);
         collision.tag_range(built.collision.clone(), TAG + k as u32);
-        standing.0.push(Stood { bounds: built.bounds, full, far, near: false, lightmap, solid: vec![built.collision.clone()], panes: built.panes.clone(), lamps: built.lamps.clone() });
+        standing.0.push(Stood { bounds: built.bounds, full, far, near: false, lightmap, solid: vec![built.collision.clone()], panes: built.panes.clone(), lamps: built.lamps.clone(), mat: walls_of(world.buildings.get(k)), bites: Vec::new(), bitten: true });
     }
     standing
 }
@@ -524,6 +535,8 @@ fn rebuild(
     }
     let mut built = Built { meshes: raised.meshes, far: raised.far, lightmap: raised.lightmap, ..default() };
     (stood.full, stood.far, stood.lightmap) = draw(stood.near, &mut built, commands, meshes, images, assets);
+    // (Whole, till what's been bitten out of it is again: `destruction`.)
+    (stood.mat, stood.bitten) = (walls_of(Some(building)), stood.bites.is_empty());
     // Solid: of the old triangles, those that aren't there any more out,
     // and of the new ones, those that weren't there in (most of a
     // building is as it was, whatever's done to a room of it); and the
@@ -546,6 +559,7 @@ fn rebuild(
     for i in gone {
         let t = world.tri(i);
         edits.unsettle_built([&t]);
+        edits.stirred(i);
         (lo, hi) = t.iter().fold((lo, hi), |(lo, hi), p| (lo.min(p.xz()), hi.max(p.xz())));
         world.remove_triangle(i);
     }
@@ -639,6 +653,12 @@ pub(crate) fn work(
             rebuild(k, Some(&now), w, standing, world, edits, &mut commands, (&mut meshes, &mut images, &assets));
         }
     }
+    // (And those a cut that's been taken back went through.)
+    for k in std::mem::take(&mut edits.rebuilds) {
+        if k < w.buildings.len() {
+            rebuild(k, None, w, standing, world, edits, &mut commands, (&mut meshes, &mut images, &assets));
+        }
+    }
     let Some(Spawnable::Fit(tool)) = settings.request else { return };
     settings.request = None;
     // (Dragged out: from where the button went down to where it's aimed
@@ -659,7 +679,7 @@ pub(crate) fn work(
             // A building of one room, where there was none.
             w.buildings.push(Building::lone(at, right, away, size, plain(settings.mat)));
             w.built.push(Built::default());
-            standing.0.push(Stood { bounds: (Vec3::ZERO, Vec3::ZERO), full: Vec::new(), far: Vec::new(), near: true, lightmap: None, solid: Vec::new(), panes: 0..0, lamps: 0..0 });
+            standing.0.push(Stood { bounds: (Vec3::ZERO, Vec3::ZERO), full: Vec::new(), far: Vec::new(), near: true, lightmap: None, solid: Vec::new(), panes: 0..0, lamps: 0..0, mat: settings.mat, bites: Vec::new(), bitten: true });
             let k = w.buildings.len() - 1;
             (k, Building { rooms: Vec::new(), links: Vec::new(), ..w.buildings[k].clone() })
         }

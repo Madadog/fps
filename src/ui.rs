@@ -1225,9 +1225,47 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 }
             }
             Spawnable::Brush(_) | Spawnable::Cut => {
-                row(ui, "Brush", |ui| {
-                    ui.add(egui::Slider::new(&mut s.brush, 0.5..=30.0).suffix(" m").text("reach").logarithmic(true));
-                });
+                use crate::spawn::Hole;
+                let cut = kind == Spawnable::Cut;
+                if cut {
+                    row(ui, "Shape", |ui| {
+                        ui.horizontal(|ui| {
+                            for hole in Hole::ALL {
+                                ui.selectable_value(&mut s.hole, hole, hole.name());
+                            }
+                            // (Those most wanted, a click away.)
+                            ui.separator();
+                            for (name, size) in [("Doorway", Vec3::new(1.2, 2.1, 1.0)), ("Window", Vec3::new(1.2, 1.0, 1.0)), ("Gateway", Vec3::new(4.0, 3.5, 1.0))] {
+                                if ui.small_button(name).clicked() {
+                                    (s.hole, s.opening, s.through) = (Hole::Block, size, true);
+                                }
+                            }
+                        });
+                    });
+                }
+                if cut && s.hole != Hole::Ball {
+                    row(ui, "Size", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().slider_width = 80.0;
+                            for (k, what) in ["w", "h"].iter().enumerate() {
+                                ui.add(egui::Slider::new(&mut s.opening[k], 0.2..=20.0).suffix(" m").text(*what).logarithmic(true));
+                            }
+                        });
+                    });
+                    row(ui, "Depth", |ui| {
+                        ui.horizontal(|ui| {
+                            ui.checkbox(&mut s.through, "Right through");
+                            ui.add_enabled(!s.through, egui::Slider::new(&mut s.opening.z, 0.1..=20.0).suffix(" m").logarithmic(true));
+                        });
+                    });
+                    row(ui, "", |ui| {
+                        ui.checkbox(&mut s.snap, "Grid align");
+                    });
+                } else {
+                    row(ui, if cut { "Size" } else { "Brush" }, |ui| {
+                        ui.add(egui::Slider::new(&mut s.brush, 0.5..=30.0).suffix(" m").text("reach").logarithmic(true));
+                    });
+                }
                 if kind != Spawnable::Cut {
                     row(ui, "Strength", |ui| {
                         ui.add(egui::Slider::new(&mut s.strength, 0.5..=20.0).suffix(" m/s").logarithmic(true));
@@ -1237,7 +1275,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                          moves with the ground, but for buildings with rooms, which stay as they are. Z takes back a stroke.",
                     );
                 } else {
-                    note = Some("Pick it, close the menu, and {alt}: a ball this big is cut out of the world there. {undo} puts it back.");
+                    note = Some("Pick it, close the menu, and {alt}: what's drawn red is cut out of whatever's there. A block near the foot of a wall goes down to the floor: a doorway. {undo} puts it back.");
                 }
             }
             Spawnable::Warp => {
@@ -1372,6 +1410,7 @@ fn menu(ctx: &egui::Context, settings: Settings, game: &mut GameState, current: 
                             MenuTab::Creatures => creatures_page(ui, e),
                             MenuTab::Vehicles => vehicles_page(ui, p),
                             MenuTab::Physics => physics_page(ui, physics, readout, s, game, mode),
+                            MenuTab::Destruction => destruction_page(ui, p, (s, game, mode), current),
                             MenuTab::Camera => camera_page(ui, p, third_person),
                             MenuTab::Sky => sky_page(ui, p, current),
                             MenuTab::Effects => effects_page(ui, p, &mut game.models, views),
@@ -3044,6 +3083,57 @@ fn sky_settings(ui: &mut egui::Ui, s: &mut SkySettings) {
         ui,
         "Over open worlds. Clouds covering most of the sky dim the sun and grey the sky. The sky made up ready that's \
          lit is the one these match; picking one sets all of them (not the time of day).",
+    );
+}
+
+/// Whether blasts break the world, what of it, and how much of it at once;
+/// and the world as it was made, made again.
+fn destruction_page(ui: &mut egui::Ui, p: &mut PlayerSettings, (maze, game, mode): (&mut MazeSettings, &mut GameState, &mut ModeSettings), current: Option<&CurrentWorld>) {
+    ui.horizontal(|ui| {
+        switch(ui, &mut p.destruction);
+        ui.label(egui::RichText::new("Blasts break the world").strong());
+    });
+    ui.add_space(4.0);
+    ui.add_enabled_ui(p.destruction, |ui| {
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.break_ground);
+            ui.label("Terrain: the ground, rock, and a maze's or a dungeon's own walls");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.break_built);
+            ui.label("Structures: buildings, and the pieces you've put up");
+        });
+        ui.horizontal(|ui| {
+            switch(ui, &mut p.collapse);
+            ui.label("What's left with nothing holding it up falls");
+        });
+        ui.add_space(4.0);
+        egui::Grid::new("destruction").num_columns(2).spacing([12.0, 6.0]).show(ui, |ui| {
+            row(ui, "Craters", |ui| {
+                ui.add(egui::Slider::new(&mut p.crater, crate::destruction::SIZES).prefix("×").text("as big").logarithmic(true).fixed_decimals(2));
+            });
+            row(ui, "Rubble", |ui| {
+                ui.add(egui::Slider::new(&mut p.gibs, 0..=1500).text("pieces kept at once (0: none)"));
+            });
+        });
+    });
+    ui.add_space(6.0);
+    if let Some(c) = current {
+        let whole = ui.add_enabled(!game.regenerate, egui::Button::new("Make this world whole again").min_size([0.0, 26.0].into()));
+        if whole.on_hover_text("The same world made afresh, everything put up or spawned in it gone").clicked() {
+            *maze = c.settings.clone();
+            if !mode.mode.minigame() {
+                mode.real();
+            }
+            (game.regenerate, game.menu_open) = (true, false);
+        }
+    }
+    note(
+        ui,
+        "Rockets, grenades, bombers and vehicles blowing up take bites out of whatever's near: craters you can shelter in, holes to \
+         shoot and climb through. The bottom of the world stays, so nobody's dropped out of it. Creatures find their way through what's \
+         left. The spawn menu's Cut tool cuts neater holes, and can put them back. The minigames keep their worlds whole, but for \
+         Demolition.",
     );
 }
 

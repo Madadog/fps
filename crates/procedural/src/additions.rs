@@ -1,6 +1,7 @@
 //! Pieces to add to a world once it's made (the game's `edit`, from the
-//! spawn menu): a block, a wall, a floor, a slope, a flight of stairs, a
-//! pillar, an arch, a fence. Each is a [`Plan`]: what it is, what it looks
+//! spawn menu): a block, a wall, a wall with a doorway or a window in it, a
+//! battlement, a floor, a roof, a slope, a flight of stairs, a pillar, an
+//! arch, a fence. Each is a [`Plan`]: what it is, what it looks
 //! made of, how big, and where the middle of its underside goes, turned
 //! about the upright (across is its x, away from whoever put it down its
 //! -z, as the props' ramp rises). Built, it's meshes by material and the
@@ -26,7 +27,11 @@ use crate::mesh::{Builder, Mat, Uv, Walls, flat, ngon, scale, srgb};
 pub enum Addition {
     Block,
     Wall,
+    Doorway,
+    Window,
+    Battlement,
     Floor,
+    Roof,
     Slope,
     Stairs,
     Pillar,
@@ -35,14 +40,30 @@ pub enum Addition {
 }
 
 impl Addition {
-    pub const ALL: [Addition; 8] =
-        [Addition::Block, Addition::Wall, Addition::Floor, Addition::Slope, Addition::Stairs, Addition::Pillar, Addition::Arch, Addition::Fence];
+    pub const ALL: [Addition; 12] = [
+        Addition::Block,
+        Addition::Wall,
+        Addition::Doorway,
+        Addition::Window,
+        Addition::Battlement,
+        Addition::Floor,
+        Addition::Roof,
+        Addition::Slope,
+        Addition::Stairs,
+        Addition::Pillar,
+        Addition::Arch,
+        Addition::Fence,
+    ];
 
     pub fn name(self) -> &'static str {
         match self {
             Addition::Block => "Block",
             Addition::Wall => "Wall",
+            Addition::Doorway => "Door wall",
+            Addition::Window => "Window wall",
+            Addition::Battlement => "Battlement",
             Addition::Floor => "Floor",
+            Addition::Roof => "Roof",
             Addition::Slope => "Slope",
             Addition::Stairs => "Stairs",
             Addition::Pillar => "Pillar",
@@ -55,6 +76,10 @@ impl Addition {
         match self {
             Addition::Block => "a solid block of the world, the size below: it stays where it's put",
             Addition::Wall => "a wall across the view, as wide, high and thick as below",
+            Addition::Doorway => "a wall across the view with a doorway through its middle, big enough for whoever's big",
+            Addition::Window => "a wall across the view with an opening through its middle at the height of your eyes: to see and shoot through, and climb through",
+            Addition::Battlement => "a wall across the view with gaps along its top, to shoot from behind",
+            Addition::Roof => "a pitched roof, its ridge running across the view: over four walls, as wide and as long as they stand",
             Addition::Floor => "a slab to stand on: a floor, a roof, a ledge on a wall, a deck across a gap (raise it with the lift)",
             Addition::Slope => "a ramp of the world's, rising away from you: walk or drive up it",
             Addition::Stairs => "a flight of stairs rising away from you, solid underneath",
@@ -68,11 +93,23 @@ impl Addition {
     /// has a length away of its own (a block, a slope), or neither (a
     /// pillar's as deep as it's wide).
     pub fn has_thickness(self) -> bool {
-        matches!(self, Addition::Wall | Addition::Floor | Addition::Arch)
+        self.upright() || self == Addition::Floor
     }
 
     pub fn has_length(self) -> bool {
-        matches!(self, Addition::Block | Addition::Floor | Addition::Slope | Addition::Stairs)
+        matches!(self, Addition::Block | Addition::Floor | Addition::Roof | Addition::Slope | Addition::Stairs)
+    }
+
+    /// Whether it's a wall of one kind or another: across the view, as
+    /// thick as [`Plan::thick`] says.
+    pub fn upright(self) -> bool {
+        matches!(self, Addition::Wall | Addition::Doorway | Addition::Window | Addition::Battlement | Addition::Arch)
+    }
+
+    /// Whether, dragged out, it runs from where that began to where it
+    /// ended, whichever way that is.
+    pub fn runs(self) -> bool {
+        self.upright() || self == Addition::Fence
     }
 
     pub fn has_height(self) -> bool {
@@ -123,6 +160,13 @@ const POST: f32 = 0.12;
 const RAIL: f32 = 0.07;
 const ROUND: usize = 14;
 const ARC: usize = 10;
+/// A doorway's this wide and high (m), a window as wide, from this far up
+/// to this far up; each less, in a wall that's too small for it to be. A
+/// battlement's teeth and the gaps between them are about this wide, and
+/// this high.
+const DOOR: (f32, f32) = (1.3, 2.3);
+const PANE: (f32, f32, f32) = (1.5, 1.0, 2.1);
+const TOOTH: (f32, f32) = (0.7, 0.8);
 
 /// A piece to add: which, of what, how big, and where.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -155,8 +199,8 @@ impl Plan {
     pub fn half(&self) -> Vec3 {
         let (s, t) = (self.size.max(Vec3::splat(0.05)), self.thick.max(0.02));
         let full = match self.kind {
-            Addition::Block | Addition::Slope | Addition::Stairs => s,
-            Addition::Wall | Addition::Arch => Vec3::new(s.x, s.y, t),
+            Addition::Block | Addition::Roof | Addition::Slope | Addition::Stairs => s,
+            Addition::Wall | Addition::Doorway | Addition::Window | Addition::Battlement | Addition::Arch => Vec3::new(s.x, s.y, t),
             Addition::Floor => Vec3::new(s.x, t, s.z),
             Addition::Pillar => Vec3::new(s.x, s.y, s.x),
             Addition::Fence => Vec3::new(s.x, s.y, POST),
@@ -226,6 +270,35 @@ impl Plan {
                 b.prism(&foot, self.base.y, self.base.y + 2.0 * h.y, Walls::plain(mat, scale(color, 0.85)), top, under, true);
             }
             Addition::Slope => self.wedge(&mut b, color, true),
+            Addition::Doorway => {
+                let (a, high) = (self.gap(DOOR.0), DOOR.1.min(2.0 * h.y * 0.85));
+                self.grid(&mut b, color, &[-h.x, -a, a, h.x], &[0.0, high, 2.0 * h.y], &|i, j| i != 1 || j != 0);
+            }
+            Addition::Window => {
+                // (In a low wall, the middle of it.)
+                let (a, tall) = (self.gap(PANE.0), 2.0 * h.y);
+                let (low, high) = if tall > PANE.2 + 0.2 { (PANE.1, PANE.2) } else { (tall * 0.4, tall * 0.85) };
+                self.grid(&mut b, color, &[-h.x, -a, a, h.x], &[0.0, low, high, tall], &|i, j| i != 1 || j != 1);
+            }
+            Addition::Battlement => {
+                // A tooth at each end, and gaps and teeth by turns between.
+                let n = ((2.0 * h.x / TOOTH.0 - 1.0) / 2.0).round().max(1.0) as usize * 2 + 1;
+                let xs: Vec<f32> = (0..=n).map(|k| if k == n { h.x } else { h.x * (2.0 * k as f32 / n as f32 - 1.0) }).collect();
+                let tall = 2.0 * h.y;
+                self.grid(&mut b, color, &xs, &[0.0, tall - TOOTH.1.min(tall * 0.4), tall], &|i, j| j == 0 || i % 2 == 0);
+            }
+            Addition::Roof => {
+                let (side, under) = (scale(color, 0.85), scale(color, 0.6));
+                // Its ridge along the middle, from gable to gable.
+                let ridge = |x: f32| at(x, 2.0 * h.y, 0.0);
+                for (z, out) in [(h.z, az), (-h.z, -az)] {
+                    b.poly(mat, &[at(-h.x, 0.0, z), at(h.x, 0.0, z), ridge(h.x), ridge(-h.x)], out + Vec3::Y * 1e-3, color, Uv::World, true);
+                }
+                for (x, out) in [(-h.x, -ax), (h.x, ax)] {
+                    b.poly(mat, &[at(x, 0.0, h.z), at(x, 0.0, -h.z), ridge(x)], out, side, Uv::World, true);
+                }
+                b.poly(mat, &[at(-h.x, 0.0, h.z), at(h.x, 0.0, h.z), at(h.x, 0.0, -h.z), at(-h.x, 0.0, -h.z)], Vec3::NEG_Y, under, Uv::World, true);
+            }
             Addition::Stairs => {
                 let n = self.steps();
                 let (rise, tread) = (2.0 * h.y / n as f32, 2.0 * h.z / n as f32);
@@ -272,6 +345,48 @@ impl Plan {
         }
         let meshes = Mat::ALL.into_iter().zip(b.bufs).filter(|(_, buf)| !buf.indices.is_empty()).collect();
         Built { meshes, collision: b.collision }
+    }
+
+    /// Half how wide a way through it `wide` across is: less, if there'd be
+    /// little left of it either side.
+    fn gap(&self, wide: f32) -> f32 {
+        let h = self.half();
+        (wide * 0.5).min(h.x * 0.7)
+    }
+
+    /// A wall with parts of it left out: cut up along `xs` (across it) and
+    /// `ys` (up it), with those of the cells between that `solid` (which
+    /// across, which up) says are there. (Every face ends where the next
+    /// begins, all along the same cuts: closed, corner to corner.)
+    fn grid(&self, b: &mut Builder, color: LinearRgba, xs: &[f32], ys: &[f32], solid: &dyn Fn(usize, usize) -> bool) {
+        let (mat, h, rot) = (self.mat, self.half(), self.rot());
+        let at = |x: f32, y: f32, z: f32| self.base + rot * Vec3::new(x, y, z);
+        let (ax, az) = (rot * Vec3::X, rot * Vec3::Z);
+        let (side, under) = (scale(color, 0.85), scale(color, 0.6));
+        let (nx, ny) = (xs.len() - 1, ys.len() - 1);
+        // (Beside it, over it and under it there's nothing.)
+        let there = |i: usize, j: usize| i < nx && j < ny && solid(i, j);
+        for i in 0..nx {
+            for j in 0..ny {
+                if !there(i, j) {
+                    continue;
+                }
+                let (x0, x1, y0, y1) = (xs[i], xs[i + 1], ys[j], ys[j + 1]);
+                for (z, out) in [(h.z, az), (-h.z, -az)] {
+                    b.poly(mat, &[at(x0, y0, z), at(x1, y0, z), at(x1, y1, z), at(x0, y1, z)], out, color, Uv::World, true);
+                }
+                for (x, out, beside) in [(x0, -ax, i.checked_sub(1)), (x1, ax, Some(i + 1))] {
+                    if !beside.is_some_and(|i| there(i, j)) {
+                        b.poly(mat, &[at(x, y0, h.z), at(x, y0, -h.z), at(x, y1, -h.z), at(x, y1, h.z)], out, side, Uv::World, true);
+                    }
+                }
+                for (y, out, shade, beside) in [(y0, Vec3::NEG_Y, under, j.checked_sub(1)), (y1, Vec3::Y, color, Some(j + 1))] {
+                    if !beside.is_some_and(|j| there(i, j)) {
+                        b.poly(mat, &[at(x0, y, h.z), at(x1, y, h.z), at(x1, y, -h.z), at(x0, y, -h.z)], out, shade, Uv::World, true);
+                    }
+                }
+            }
+        }
     }
 
     /// A ramp filling its box, from nothing at the near end to its full
@@ -422,7 +537,8 @@ mod tests {
                 let (holds, full) = (volume(&built.collision), half.x * half.y * half.z * 8.0);
                 let share = match kind {
                     Addition::Block | Addition::Wall | Addition::Floor => (0.999, 1.001),
-                    Addition::Slope | Addition::Stairs => (0.499, 0.501),
+                    Addition::Slope | Addition::Stairs | Addition::Roof => (0.499, 0.501),
+                    Addition::Doorway | Addition::Window | Addition::Battlement => (0.35, 0.98),
                     Addition::Pillar => (0.7, 0.79),
                     Addition::Arch => (0.3, 0.95),
                     Addition::Fence => (0.01, 1.0),
@@ -465,6 +581,27 @@ mod tests {
         let slope = plan(Addition::Slope, Vec3::new(2.0, 1.0, 4.0), 0.3, std::f32::consts::FRAC_PI_2).build();
         let highest = slope.collision.iter().flatten().copied().reduce(|a, b| if a.y > b.y { a } else { b }).unwrap();
         assert!((highest.y - 2.5).abs() < 1e-4 && (highest.x - (3.0 - 2.0)).abs() < 1e-3, "{highest}");
+        // A doorway's there to be walked through, a window to be seen
+        // through; a battlement has a gap beside each tooth.
+        let see = |kind: Addition, x: f32, y: f32| {
+            let p = plan(kind, Vec3::new(4.2, 3.0, 1.0), 0.4, 0.0);
+            let mut world = crate::collision::CollisionWorld::new(p.build().collision, 1.0);
+            world.clear(p.base + Vec3::new(x, y, 2.0), p.base + Vec3::new(x, y, -2.0))
+        };
+        for (kind, x, y, open) in [
+            (Addition::Doorway, 0.0, 0.05, true),
+            (Addition::Doorway, 0.6, 2.2, true),
+            (Addition::Doorway, 0.0, 2.6, false),
+            (Addition::Doorway, 1.0, 1.0, false),
+            (Addition::Window, 0.0, 1.6, true),
+            (Addition::Window, 0.0, 0.8, false),
+            (Addition::Battlement, 0.0, 2.6, true),
+            (Addition::Battlement, 0.6, 2.6, false),
+            (Addition::Battlement, 0.0, 1.9, false),
+            (Addition::Battlement, 2.0, 2.9, false),
+        ] {
+            assert_eq!(see(kind, x, y), open, "{kind:?} {x} across, {y} up");
+        }
         // An arch has a way through its middle, and none through a pier.
         let arch = plan(Addition::Arch, Vec3::new(4.0, 3.0, 1.0), 0.4, 0.0);
         let mut world = crate::collision::CollisionWorld::new(arch.build().collision, 1.0);

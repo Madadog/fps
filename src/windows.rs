@@ -289,7 +289,7 @@ mod tests {
         let pane = |z: f32| Pane { centre: Vec3::new(0.0, 1.5, z), along: Vec3::Z, up: Vec3::Y * 0.75, normal: Vec3::X };
         let mut w = World::new();
         w.insert_resource(CollisionWorld::with_panes(Vec::new(), vec![pane(1.0), pane(4.0)], 1.0));
-        let stood = crate::rooms::Stood { bounds: (Vec3::ZERO, Vec3::ONE), full: Vec::new(), far: Vec::new(), near: false, lightmap: None, solid: Vec::new(), panes: 0..1, lamps: 0..0 };
+        let stood = crate::rooms::Stood { bounds: (Vec3::ZERO, Vec3::ONE), full: Vec::new(), far: Vec::new(), near: false, lightmap: None, solid: Vec::new(), panes: 0..1, lamps: 0..0, mat: crate::procedural::Mat::Brick, bites: Vec::new(), bitten: true };
         w.insert_resource(Standing(vec![stood]));
         w.insert_resource(Windows::default());
         w.insert_resource(Assets::<Mesh>::default());

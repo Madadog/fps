@@ -84,6 +84,11 @@ pub struct Tree {
 }
 
 impl Tree {
+    /// One of the collision world's triangles that are its own.
+    pub fn solid(&self) -> Option<u32> {
+        (!self.solid.is_empty()).then_some(self.solid.start)
+    }
+
     /// How far its trunk reaches from its middle line, and how far up it.
     fn trunk(&self) -> (f32, f32) {
         let along = |p: &Vec3| (*p - self.base).dot(self.up);
@@ -559,7 +564,9 @@ pub fn grow(
             }
             let (wide, top) = t.trunk();
             let t = &trees.all[k];
-            let clear = t.off_trunk(player.pos, top) > wide + 1.0 && world.boxes().iter().all(|b| t.off_trunk(b.pos, top) > wide + b.half.max_element() + 0.3);
+            // (Nor does one with the ground gone from under it.)
+            let foot = (t.base + t.up * 0.4, t.base - t.up * 0.4);
+            let clear = world.raycast_static(foot.0, foot.1).is_some() && t.off_trunk(player.pos, top) > wide + 1.0 && world.boxes().iter().all(|b| t.off_trunk(b.pos, top) > wide + b.half.max_element() + 0.3);
             match clear {
                 true => {
                     changed.extend(trees.regrow(k, &mut world));

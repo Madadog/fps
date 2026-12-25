@@ -42,7 +42,13 @@
 //!   hurt their own side too; off by default), oob (warp|kill|nothing: what
 //!   falling off the bottom of the world does; warp by default), fell
 //!   (R@FRAME: a blast R m wide where the player is that only the trees
-//!   feel, felling those it reaches), grow (FRAME: the trees felled grow
+//!   feel, felling those it reaches), blasts (R@FRAME+FRAME...: a blast R m
+//!   wide where the crosshair points, on each of those frames, that breaks
+//!   the world and does nothing else), destruction (0|1: whether blasts
+//!   break the world at all; on by default), breakground, breakbuilt,
+//!   collapse (0|1), crater (times as big a hole as they come), hole
+//!   (ball|block|round: what the Cut tool cuts, opening=WxHxD big,
+//!   through=0|1 right through), grow (FRAME: the trees felled grow
 //!   again then), game
 //!   (goal|skirmish|flags, or ctf: what the world's played as, see
 //!   `modes`; or a minigame, chopsticks|golf|crates|marbles, see `minigames`:
@@ -848,7 +854,7 @@ impl Plugin for DebugPlugin {
             .add_systems(Startup, controls)
             .add_systems(PreUpdate, (deaf.before(InputSystems), (fingers, pad).after(deaf).before(InputSystems), hold_keys.after(InputSystems)))
             .add_systems(PreUpdate, pointer.in_set(bevy_egui::EguiInputSet::ReadBevyMessages))
-            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot), fell.after(shoot)))
+            .add_systems(Update, (face.after(crate::regenerate).before(PlayerSet), shoot.after(PlayerSet), put_warps.after(shoot), cut_nav.after(shoot), fell.after(shoot), wound.after(shoot).before(crate::destruction::work)))
             .add_systems(PostUpdate, onlook.after(crate::warp_view::layers).before(TransformSystems::Propagate));
     }
 }
@@ -1392,6 +1398,15 @@ fn apply_preset(
     if let Some(n) = shot.num("creaturefall") {
         enemy_settings.fall_damage = n != 0.0;
     }
+    let breaks = &mut *player_settings;
+    for (key, on) in [("destruction", &mut breaks.destruction), ("breakground", &mut breaks.break_ground), ("breakbuilt", &mut breaks.break_built), ("collapse", &mut breaks.collapse)] {
+        if let Some(n) = shot.num(key) {
+            *on = n != 0.0;
+        }
+    }
+    if let Some(n) = shot.num("crater") {
+        player_settings.crater = n;
+    }
     if let Some(n) = shot.num("friendlyfire") {
         player_settings.friendly_fire = n != 0.0;
     }
@@ -1506,6 +1521,19 @@ fn apply_preset(
     }
     // The structures, the pieces of the world and the terrain tools.
     let spawn = &mut *spawn;
+    if let Some(hole) = shot.get("hole").and_then(|v| crate::spawn::Hole::ALL.into_iter().find(|h| h.name().to_lowercase() == v)) {
+        spawn.hole = hole;
+    }
+    if let Some(size) = shot.get("opening") {
+        let sides: Vec<f32> = size.split('x').filter_map(|v| v.parse().ok()).collect();
+        match sides[..] {
+            [w, h, d] => spawn.opening = Vec3::new(w, h, d),
+            _ => warn!("opening={size}: not WxHxD"),
+        }
+    }
+    if let Some(n) = shot.num("through") {
+        spawn.through = n != 0.0;
+    }
     for (key, value) in [("swide", &mut spawn.wide), ("shigh", &mut spawn.high), ("smany", &mut spawn.many)] {
         if let Some(n) = shot.num(key) {
             *value = n as u32;
@@ -2712,6 +2740,22 @@ fn warps_line(ends: &Query<(Entity, &crate::warps::Warp)>, props: &Props, world:
 /// stands across (at the height of a body's middle) taken as too narrow for
 /// anyone, so that a wall `ahead` put up is gone round by the routes (and,
 /// with warps about, through them).
+/// blasts=R@FRAME+FRAME...: on each of those frames, a blast R m wide where
+/// the crosshair points that only breaks what the world's made of.
+fn wound(shot: Res<Shot>, player: Res<Player>, mut world: ResMut<CollisionWorld>, mut wounds: ResMut<crate::destruction::Wounds>, mut effects: ResMut<crate::effects::Effects>) {
+    let Some((reach, frames)) = shot.get("blasts").and_then(|v| v.split_once('@')) else { return };
+    if let Ok(reach) = reach.parse::<f32>()
+        && frames.split('+').any(|f| f.parse() == Ok(shot.frame))
+    {
+        let (eye, dir) = player.sight();
+        if let Some((t, n)) = world.raycast_static(eye, eye + dir * 400.0) {
+            let at = eye + dir * 400.0 * t + n * 0.05;
+            wounds.blast(at, reach);
+            effects.blast(at, reach, false);
+        }
+    }
+}
+
 /// fell=R@FRAME: a blast R m wide where the player is, on that frame, that
 /// fells any tree it reaches (and nothing else: only the trees are told);
 /// grow=FRAME: every tree felled grows again on that frame.

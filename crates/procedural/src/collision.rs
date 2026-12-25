@@ -1423,12 +1423,37 @@ fn ray_triangle(from: Vec3, d: Vec3, [a, b, c]: [Vec3; 3]) -> Option<f32> {
     let qv = tv.cross(e1);
     let v = d.dot(qv) * inv;
     let t = e2.dot(qv) * inv;
-    // (A shade over its edges, by as much as these sums can be out: a ray
-    // through a corner or along an edge that triangles share mustn't slip
-    // between them, as a long one otherwise can.)
+    // (By an edge, closer to it than these sums can be out, they're done
+    // again more finely: a ray through a corner or along an edge that
+    // triangles share mustn't slip between them, as a long one otherwise
+    // can; nor be stopped by the end of a needle it goes metres past.)
     let slack = 8.0 * f32::EPSILON * (tv.length() * pv.length().max(d.length() * e1.length()) * inv.abs()).max(1.0);
-    (u >= -slack && v >= -slack && u + v <= 1.0 + slack && (0.0..=1.0).contains(&t)).then_some(t)
+    let within = u.min(v).min(1.0 - u - v);
+    if within < -slack || !(0.0..=1.0).contains(&t) {
+        return None;
+    }
+    if within > slack { Some(t) } else { ray_triangle_finely(from, d, [a, b, c]) }
 }
+
+/// [`ray_triangle`], in twice as many figures: a hair over its edges.
+#[cold]
+fn ray_triangle_finely(from: Vec3, d: Vec3, tri: [Vec3; 3]) -> Option<f32> {
+    let (from, d, [a, b, c]) = (from.as_dvec3(), d.as_dvec3(), tri.map(|p| p.as_dvec3()));
+    let (e1, e2) = (b - a, c - a);
+    let pv = d.cross(e2);
+    let det = e1.dot(pv);
+    if det == 0.0 {
+        return None;
+    }
+    let (tv, inv) = (from - a, 1.0 / det);
+    let qv = tv.cross(e1);
+    let (u, v, t) = (tv.dot(pv) * inv, d.dot(qv) * inv, (e2.dot(qv) * inv) as f32);
+    (u >= -FINE && v >= -FINE && u + v <= 1.0 + FINE && (0.0..=1.0).contains(&t)).then_some(t)
+}
+
+/// How far over a triangle's edge a ray may go and still meet it, as a
+/// share of how far across the triangle is.
+const FINE: f64 = 1e-6;
 
 /// Where the ray `from + t·d` (t in 0..1) enters a box, or leaves it if it
 /// starts inside, with that face's outward normal (so from inside a ray sees

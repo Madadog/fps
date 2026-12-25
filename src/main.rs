@@ -17,6 +17,7 @@ mod combat;
 mod debug;
 mod detour;
 mod edged;
+mod destruction;
 mod edit;
 mod effects;
 mod enemies;
@@ -133,7 +134,7 @@ fn main() {
         .add_plugins((overlay::OverlayPlugin, lamps::LampsPlugin, thumbs::ThumbsPlugin, swell::SwellPlugin, chain::ChainPlugin))
         .add_plugins((warps::WarpPlugin, warp_view::WarpViewPlugin, warp_light::WarpLightPlugin))
         .add_plugins(warp_copies::WarpCopiesPlugin)
-        .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin, tutorial::TutorialPlugin))
+        .add_plugins((facing::FacingPlugin, modes::ModePlugin, minigames::MinigamePlugin, edged::EdgedPlugin, tutorial::TutorialPlugin, destruction::DestructionPlugin))
         .insert_resource(MazeSettings::default())
         .insert_resource(PlayerSettings::default())
         .insert_resource(if run.is_some() { GameState::default() } else { GameState::starting() })
@@ -638,6 +639,15 @@ pub struct PlayerSettings {
     pub shadow_quality: usize,
     pub soft_shadows: bool,
     pub lamp_shadows: bool,
+    /// Whether blasts break the world ([`destruction`]): its own ground and
+    /// walls, what's built on it (pieces put up, buildings of rooms), and
+    /// whether what's cut loose falls. And how big a bite one takes, next
+    /// to how big they come.
+    pub destruction: bool,
+    pub break_ground: bool,
+    pub break_built: bool,
+    pub collapse: bool,
+    pub crater: f32,
     /// The gravity gun: how far off it picks things up, holds and shoves
     /// them (m), and the heaviest it moves at full speed (kg: heavier ones
     /// go slower), or without limit.
@@ -666,10 +676,12 @@ impl PlayerSettings {
     }
 
     /// As the game comes, but for how it looks ([`Self::looks_from`]): what
-    /// a minigame's played with, the same for everyone.
+    /// a minigame's played with, the same for everyone. (Its world too: that
+    /// isn't to be broken, unless the minigame's about breaking it.)
     pub fn fair(&self) -> PlayerSettings {
         let mut fair = PlayerSettings::default();
         fair.looks_from(self);
+        fair.destruction = false;
         fair
     }
 
@@ -795,6 +807,11 @@ impl Default for PlayerSettings {
             show_nav: false,
             interior_lights: 1.0,
             prop_damage: true,
+            destruction: true,
+            break_ground: true,
+            break_built: true,
+            collapse: true,
+            crater: 1.0,
             manual_gears: false,
             handling: vehicles::Handling::DEFAULT,
             steer_by_camera: false,
@@ -895,6 +912,7 @@ pub enum MenuTab {
     Creatures,
     Vehicles,
     Physics,
+    Destruction,
     Camera,
     Sky,
     Effects,
@@ -902,7 +920,7 @@ pub enum MenuTab {
 }
 
 impl MenuTab {
-    pub const ALL: [MenuTab; 12] = [
+    pub const ALL: [MenuTab; 13] = [
         MenuTab::World,
         MenuTab::Mode,
         MenuTab::Player,
@@ -911,6 +929,7 @@ impl MenuTab {
         MenuTab::Creatures,
         MenuTab::Vehicles,
         MenuTab::Physics,
+        MenuTab::Destruction,
         MenuTab::Camera,
         MenuTab::Sky,
         MenuTab::Effects,
@@ -927,6 +946,7 @@ impl MenuTab {
             MenuTab::Creatures => "Creatures",
             MenuTab::Vehicles => "Vehicles",
             MenuTab::Physics => "Physics",
+            MenuTab::Destruction => "Destruction",
             MenuTab::Camera => "Camera",
             MenuTab::Sky => "Sky and light",
             MenuTab::Effects => "Effects",
@@ -1129,6 +1149,15 @@ impl CurrentWorld {
         match &self.level {
             Level::Procedural(w) => w.tutorial.as_deref(),
             Level::Maze { .. } => None,
+        }
+    }
+
+    /// How high the bottom of it is, as it was made. (None where down
+    /// isn't the same way everywhere, and nothing's the bottom.)
+    pub fn bottom(&self) -> Option<f32> {
+        match &self.level {
+            Level::Maze { .. } => Some(self.bounds().0.y),
+            Level::Procedural(w) => w.pull.level().then_some(w.min.y),
         }
     }
 

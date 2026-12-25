@@ -231,6 +231,27 @@ const GROUND: f32 = 3.0;
 const ROUGH: f32 = 0.03;
 const OVERHEAD: f32 = 40.0;
 
+/// What shape of hole the "Cut" tool cuts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Hole {
+    #[default]
+    Ball,
+    Block,
+    Round,
+}
+
+impl Hole {
+    pub const ALL: [Hole; 3] = [Hole::Ball, Hole::Block, Hole::Round];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Hole::Ball => "Ball",
+            Hole::Block => "Block",
+            Hole::Round => "Round",
+        }
+    }
+}
+
 /// The terrain tools' brushes ([`crate::edit`]).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Brush {
@@ -381,7 +402,11 @@ impl Spawnable {
         Spawnable::Structure(Structure::Bridge),
         Spawnable::Addition(Addition::Block),
         Spawnable::Addition(Addition::Wall),
+        Spawnable::Addition(Addition::Doorway),
+        Spawnable::Addition(Addition::Window),
+        Spawnable::Addition(Addition::Battlement),
         Spawnable::Addition(Addition::Floor),
+        Spawnable::Addition(Addition::Roof),
         Spawnable::Addition(Addition::Slope),
         Spawnable::Addition(Addition::Stairs),
         Spawnable::Addition(Addition::Pillar),
@@ -465,7 +490,7 @@ impl Spawnable {
             Spawnable::Addition(piece) => piece.about(),
             Spawnable::Erase => "{alt} a piece you've put up (a wall, a floor, stairs...) to take it down",
             Spawnable::Brush(brush) => brush.about(),
-            Spawnable::Cut => "{alt} to cut a ball out of the world where the crosshair points: a hole in the ground, a way through a wall",
+            Spawnable::Cut => "{alt} to cut a hole where the crosshair points, in the ground or anything built: a ball, a block (a doorway, a window, a cellar) or a round one, right through or as deep as you like",
             Spawnable::Fit(tool) => tool.about(),
             Spawnable::Warp => "a pair of flat ends, whatever goes into one coming out of the other: {alt} where each goes, or on one to change its pair",
         }
@@ -769,6 +794,12 @@ pub struct SpawnSettings {
     /// works (m/s, raising and lowering).
     pub brush: f32,
     pub strength: f32,
+    /// The "Cut" tool: what shape of hole it cuts, how big one that isn't
+    /// a ball is (across, up, and into what's cut, m), and whether it goes
+    /// right through whatever it's cut in, however thick.
+    pub hole: Hole,
+    pub opening: Vec3,
+    pub through: bool,
     /// The warp tool ([`crate::warps`]): how the next pair's made (or the
     /// one picked, changed as these are), and whether an end aimed at a
     /// floor or a ceiling lies flat on it (else it stands on it like a
@@ -840,6 +871,9 @@ impl Default for SpawnSettings {
             readout: None,
             brush: 4.0,
             strength: 4.0,
+            hole: Hole::Ball,
+            opening: Vec3::new(1.2, 2.1, 1.0),
+            through: true,
             pair: Pair::default(),
             lay_flat: false,
             lone: None,

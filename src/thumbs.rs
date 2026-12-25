@@ -173,7 +173,11 @@ fn sample(kind: Addition) -> Plan {
     let (size, mat) = match kind {
         Addition::Block => (Vec3::new(2.0, 2.0, 2.0), Mat::Stone),
         Addition::Wall => (Vec3::new(3.6, 2.4, 1.0), Mat::Brick),
+        Addition::Doorway => (Vec3::new(3.6, 3.0, 1.0), Mat::Brick),
+        Addition::Window => (Vec3::new(3.6, 2.8, 1.0), Mat::Brick),
+        Addition::Battlement => (Vec3::new(4.0, 2.4, 1.0), Mat::Stone),
         Addition::Floor => (Vec3::new(3.0, 1.0, 3.0), Mat::Planks),
+        Addition::Roof => (Vec3::new(3.2, 1.6, 3.2), Mat::Ceramic),
         Addition::Slope => (Vec3::new(2.2, 1.6, 3.2), Mat::Concrete),
         Addition::Stairs => (Vec3::new(2.2, 2.0, 3.0), Mat::Stone),
         Addition::Pillar => (Vec3::new(0.9, 3.0, 0.9), Mat::Stone),

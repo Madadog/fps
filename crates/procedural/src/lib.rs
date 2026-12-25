@@ -29,6 +29,7 @@ pub mod body;
 pub mod build;
 pub mod building;
 mod canyon;
+pub mod carve;
 mod castle;
 mod caves;
 mod city;

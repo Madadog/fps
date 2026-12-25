@@ -531,7 +531,7 @@ pub fn detonate(
     mut combat: ResMut<Combat>,
     mut effects: ResMut<Effects>,
     mut cubes: ResMut<Props>,
-    (mut sfx, mut ragdolls): (ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>),
+    (mut sfx, mut ragdolls, mut wounds): (ResMut<Sfx>, ResMut<crate::ragdoll::Ragdolls>, ResMut<crate::destruction::Wounds>),
     mut creatures: Query<(Entity, &mut Creature)>,
     mut rides: Query<&mut Ride>,
 ) {
@@ -601,9 +601,10 @@ pub fn detonate(
                 sfx.cry(b.species, Cry::Hurt, b.body.pos, 1.0);
             }
         }
-        // (What of the world takes harm: a tree.)
+        // (What of the world takes harm: a tree; and what it's made of.)
         if !blast.splat {
             cubes.blast_world(blast.at, blast.radius, blast.damage);
+            wounds.blast(blast.at, blast.radius);
         }
         // Props: knocked where the blast is nearest them, the light ones
         // flying.
