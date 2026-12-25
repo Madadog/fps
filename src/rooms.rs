@@ -1081,6 +1081,53 @@ mod tests {
     }
 
     #[test]
+    fn a_wall_blown_open_stays_open_as_the_building_is_worked_on_and_is_mended_by_the_tool_for_it() {
+        let mut site = site();
+        site.w.init_resource::<crate::destruction::Wounds>();
+        site.w.init_resource::<crate::effects::Gibs>();
+        site.w.init_resource::<crate::effects::Effects>();
+        site.w.init_resource::<crate::sfx::Sfx>();
+        site.w.init_resource::<crate::props::Props>();
+        site.w.init_resource::<crate::PlayerSettings>();
+        site.w.init_resource::<crate::possess::Possession>();
+        site.w.init_resource::<Time>();
+        site.w.init_resource::<ButtonInput<MouseButton>>();
+        site.w.insert_resource(crate::effects::Decals(CollisionWorld::new(Vec::new(), 5.0)));
+        let (blow, edit) = (site.w.register_system(crate::destruction::work), site.w.register_system(crate::edit::work));
+        let frame = |site: &mut Site| [blow, edit, site.work, blow].into_iter().for_each(|s| site.w.run_system(s).unwrap());
+        frame(&mut site);
+        // A room put up on open ground, its back wall blown in from
+        // outside it.
+        assert_eq!(site.aim(Vec3::new(-40.0, 4.0, -40.0), Vec3::new(-33.0, 0.0, -33.0), Fit::Room), None);
+        let k = site.world().buildings.len() - 1;
+        let b = site.world().buildings[k].clone();
+        let size = site.w.resource::<SpawnSettings>().span.max(Vec3::new(1.5, 2.2, 1.5));
+        let (at, out) = (b.p(Vec2::new(size.x * 0.5, size.z), 1.4), Vec3::new(b.n.x, 0.0, b.n.y));
+        let (eye, inside) = (at + out * 5.0, at - out);
+        assert!(!site.clear(eye, inside), "open already");
+        site.w.resource_mut::<crate::destruction::Wounds>().blast(at + out * 0.1, 4.0);
+        frame(&mut site);
+        assert!(site.clear(eye, inside), "no hole");
+        // Worked on (a doorway put in its front), it's built again: with
+        // the hole in it.
+        let front = b.p(Vec2::new(size.x * 0.5, 0.0), 1.2);
+        site.aim(front - out * 5.0, front, Fit::Doorway);
+        frame(&mut site);
+        assert!(site.clear(eye, inside) && site.w.resource::<Standing>().0[k].bites.len() == 1, "the hole's gone");
+        // And mended, whole.
+        let edge = [2.0, 1.5, 1.0, -1.0, -1.5, -2.0].into_iter().map(|x| at + Vec3::new(b.n.y, 0.0, -b.n.x) * x).find(|p| !site.w.resource_mut::<CollisionWorld>().clear_past_glass(*p + out, *p - out)).expect("some of the wall");
+        let mut player = site.w.resource_mut::<Player>();
+        let way = (edge - eye).normalize();
+        player.place(eye, way);
+        player.pitch = way.y.asin();
+        let mut s = site.w.resource_mut::<SpawnSettings>();
+        (s.chosen, s.request) = (Spawnable::Mend, Some(Spawnable::Mend));
+        frame(&mut site);
+        assert_eq!(site.w.resource::<SpawnSettings>().note.as_ref().map(|n| n.0.as_str()), Some("Mended the building"));
+        assert!(!site.clear(eye, inside) && site.w.resource::<Standing>().0[k].bites.is_empty(), "still a hole");
+    }
+
+    #[test]
     fn a_room_begun_on_open_ground_is_built_onto_walled_across_and_taken_away() {
         let mut site = site();
         let buildings = site.world().buildings.len();
