@@ -310,7 +310,7 @@ mod tests {
     use crate::edit::tests::{Site, maze_site, site};
     use crate::procedural::additions::{Addition, Plan};
     use crate::procedural::{Kind, ProcSettings};
-    use crate::spawn::{Hole, Spawnable, Undo};
+    use crate::spawn::{Hole, Spawnable};
     use bevy::ecs::system::SystemId;
 
     /// A world to blow holes in, with everything that takes.
@@ -378,10 +378,9 @@ mod tests {
             all
         }
 
-        /// A piece put up as planned, in two frames.
+        /// A piece put up as planned.
         fn put_up(&mut self, plan: Plan) {
-            self.site.w.resource_mut::<SpawnSettings>().unmade.push(Undo::Erased(plan, Entity::PLACEHOLDER));
-            self.site.frames(2);
+            self.site.put_up(plan);
         }
     }
 

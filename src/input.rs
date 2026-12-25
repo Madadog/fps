@@ -68,6 +68,15 @@ pub enum Action {
     Square,
     Further,
     Nearer,
+    /// With a building tool in the spawn tool's hand
+    /// ([`crate::edit::hand`]): what's to be put up turned, raised and
+    /// lowered (or a brush made wider and narrower), what the crosshair's on
+    /// copied, and the magnet and the grid turned on and off.
+    BuildTurn,
+    BuildHigher,
+    BuildLower,
+    BuildCopy,
+    BuildGrid,
     Use,
     SpawnMenu,
     Undo,
@@ -99,6 +108,7 @@ pub enum Category {
     Looking,
     Weapons,
     Gravity,
+    Building,
     Things,
     Vehicles,
     Ways,
@@ -106,7 +116,7 @@ pub enum Category {
 }
 
 impl Category {
-    pub const ALL: [Category; 8] = [Category::Movement, Category::Looking, Category::Weapons, Category::Gravity, Category::Things, Category::Vehicles, Category::Ways, Category::Game];
+    pub const ALL: [Category; 9] = [Category::Movement, Category::Looking, Category::Weapons, Category::Gravity, Category::Building, Category::Things, Category::Vehicles, Category::Ways, Category::Game];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -114,6 +124,7 @@ impl Category {
             Category::Looking => "Looking about",
             Category::Weapons => "Weapons",
             Category::Gravity => "Gravity gun, holding something",
+            Category::Building => "Spawn tool, building",
             Category::Things => "Things",
             Category::Vehicles => "Vehicles",
             Category::Ways => "Ways of going about",
@@ -128,11 +139,13 @@ const FOOT: u8 = 1;
 /// (Holding something with the gravity gun.)
 const HELD: u8 = 2;
 const SEAT: u8 = 4;
-const ALWAYS: u8 = FOOT | HELD | SEAT;
+/// (A building tool in the spawn tool's hand.)
+const BUILD: u8 = 8;
+const ALWAYS: u8 = FOOT | HELD | SEAT | BUILD;
 
 impl Action {
     /// Every one but the slots, in the order they're listed.
-    const PLAIN: [Action; 46] = [
+    const PLAIN: [Action; 51] = [
         Action::Forward,
         Action::Back,
         Action::Left,
@@ -157,6 +170,11 @@ impl Action {
         Action::Square,
         Action::Further,
         Action::Nearer,
+        Action::BuildTurn,
+        Action::BuildHigher,
+        Action::BuildLower,
+        Action::BuildCopy,
+        Action::BuildGrid,
         Action::Use,
         Action::SpawnMenu,
         Action::Undo,
@@ -240,6 +258,11 @@ impl Action {
             Action::Square => "Square it up",
             Action::Further => "Further off",
             Action::Nearer => "Nearer",
+            Action::BuildTurn => "Turn it (back, sprinting)",
+            Action::BuildHigher => "Higher · bigger (taller, sprinting)",
+            Action::BuildLower => "Lower · smaller (shorter, sprinting)",
+            Action::BuildCopy => "Copy the piece aimed at (all joined to it, sprinting)",
+            Action::BuildGrid => "Magnet, grid or free (straight again, sprinting)",
             Action::Use => "Pick up · put down · get in · get out",
             Action::SpawnMenu => "Spawn menu",
             Action::Undo => "Undo a spawn, a joint, a change to the world",
@@ -295,6 +318,11 @@ impl Action {
             Action::Square => "square",
             Action::Further => "further",
             Action::Nearer => "nearer",
+            Action::BuildTurn => "rotate",
+            Action::BuildHigher => "higher",
+            Action::BuildLower => "lower",
+            Action::BuildCopy => "copy",
+            Action::BuildGrid => "magnet",
             Action::Use => "use",
             Action::SpawnMenu => "spawn",
             Action::Undo => "undo",
@@ -327,6 +355,7 @@ impl Action {
             Action::LookUp | Action::LookDown | Action::LookLeft | Action::LookRight => Category::Looking,
             Action::Fire | Action::Alt | Action::Aim | Action::Reload | Action::Next | Action::Previous | Action::Drop | Action::Slot(_) => Category::Weapons,
             Action::Freeze | Action::Turn | Action::Square | Action::Further | Action::Nearer => Category::Gravity,
+            Action::BuildTurn | Action::BuildHigher | Action::BuildLower | Action::BuildCopy | Action::BuildGrid => Category::Building,
             Action::Use | Action::SpawnMenu | Action::Undo | Action::Possess | Action::Glider | Action::Flashlight => Category::Things,
             Action::GearUp | Action::GearDown | Action::Horn | Action::Lights | Action::Seat => Category::Vehicles,
             Action::Fly | Action::Noclip | Action::View | Action::FreeCam => Category::Ways,
@@ -334,15 +363,18 @@ impl Action {
         }
     }
 
-    /// When it's listened for ([`FOOT`], [`HELD`], [`SEAT`]).
+    /// When it's listened for ([`FOOT`], [`HELD`], [`SEAT`], [`BUILD`]).
     fn when(self) -> u8 {
         match self {
-            // (The wheel's the weapons', but for what the gravity gun holds.)
+            // (The wheel's the weapons', but for what the gravity gun holds
+            // and what's being built.)
             Action::Next | Action::Previous => FOOT | SEAT,
+            Action::Reload => FOOT | HELD | SEAT,
+            Action::BuildTurn | Action::BuildHigher | Action::BuildLower | Action::BuildCopy | Action::BuildGrid => BUILD,
             Action::Freeze | Action::Turn | Action::Square | Action::Further | Action::Nearer => HELD,
-            Action::Glider => FOOT,
+            Action::Glider => FOOT | BUILD,
             // (Driving, the same key's a gear.)
-            Action::Undo | Action::Fly | Action::Noclip => FOOT | HELD,
+            Action::Undo | Action::Fly | Action::Noclip => FOOT | HELD | BUILD,
             Action::GearUp | Action::GearDown | Action::Horn | Action::Lights | Action::Seat => SEAT,
             _ => ALWAYS,
         }
@@ -383,6 +415,11 @@ impl Action {
             Action::Square => vec![Key(KeyCode::KeyG)],
             Action::Further => vec![Wheel(true), Pad(B::DPadRight)],
             Action::Nearer => vec![Wheel(false), Pad(B::DPadLeft)],
+            Action::BuildTurn => vec![Key(KeyCode::KeyR), Pad(B::North)],
+            Action::BuildHigher => vec![Wheel(true)],
+            Action::BuildLower => vec![Wheel(false)],
+            Action::BuildCopy => vec![Key(KeyCode::KeyT), Pad(B::LeftTrigger)],
+            Action::BuildGrid => vec![Key(KeyCode::KeyX)],
             Action::Use => vec![Key(KeyCode::KeyE), Pad(B::West)],
             Action::SpawnMenu => vec![Key(KeyCode::KeyQ), Pad(B::Select)],
             Action::Undo => vec![Key(KeyCode::KeyZ)],
@@ -1099,8 +1136,14 @@ impl Keys<'_> {
     /// a step each time either's pressed, and as many as the wheel's turned
     /// where it's on the wheel (parts of a step too).
     pub fn steps(&self, plus: Action, minus: Action) -> f32 {
+        self.steps_but(plus, minus, &[])
+    }
+
+    /// [`Keys::steps`], but not by anything one of `others` is on too.
+    pub fn steps_but(&self, plus: Action, minus: Action, others: &[Action]) -> f32 {
+        let theirs = |b: &Bind| others.iter().any(|o| self.binds(*o).contains(b));
         let count = |action: Action| {
-            let bound: f32 = self.binds(action).iter().map(|b| match *b {
+            let bound: f32 = self.binds(action).iter().filter(|b| !theirs(b)).map(|b| match *b {
                 Bind::Wheel(up) => self.wheel(up),
                 other => self.went_down(other) as u8 as f32,
             })

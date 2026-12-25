@@ -301,7 +301,7 @@ fn finger(app: &mut App, id: u64, phase: TouchPhase, at: Vec2) {
 #[test]
 fn the_touchscreens_buttons_are_all_on_the_screen_and_apart() {
     for size in [Vec2::new(1920.0, 1080.0), Vec2::new(844.0, 390.0), Vec2::new(667.0, 375.0)] {
-        for scene in [Scene { aiming: true, ..default() }, Scene { aiming: true, seated: true, gravity: true, drawer: true }, Scene::default()] {
+        for scene in [Scene { aiming: true, ..default() }, Scene { aiming: true, seated: true, gravity: true, building: false, drawer: true }, Scene { aiming: true, building: true, drawer: true, ..default() }, Scene::default()] {
             let buttons = touch::layout(size, touch::UNIT, &scene);
             assert_eq!(buttons.len() > 1, scene.aiming);
             for (k, b) in buttons.iter().enumerate() {
@@ -315,7 +315,8 @@ fn the_touchscreens_buttons_are_all_on_the_screen_and_apart() {
             }
             if scene.drawer {
                 let acts: Vec<What> = buttons.iter().map(|b| b.what).collect();
-                assert!(acts.contains(&What::Act(Action::Horn)) && acts.contains(&What::Act(Action::Freeze)) && acts.contains(&What::Act(Action::Fly)));
+                // (Those for what's being done there.)
+                assert_eq!([Action::Horn, Action::Freeze, Action::BuildTurn, Action::Fly].map(|a| acts.contains(&What::Act(a))), [scene.seated, scene.gravity, scene.building, true]);
             }
         }
     }

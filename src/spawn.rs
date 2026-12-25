@@ -38,7 +38,11 @@
 //! The world's own: pieces put up as part of it (a block, a wall, a floor,
 //! a slope, stairs, a pillar, an arch, a fence), and the terrain tools that
 //! raise, lower, flatten and smooth the ground under a brush while right
-//! click is held, or cut a hole in it: all of that is [`crate::edit`]'s.
+//! click is held, or cut a hole in it: all of that is [`crate::edit`]'s. So
+//! are the tools that move, paint, mend and take down what's been put up,
+//! and the blueprints, whole buildings of pieces put up at a click; and with
+//! any of those in the spawn tool's hand, keys of their own turn it, raise
+//! it and copy what's there ([`crate::edit::hand`]).
 //!
 //! The tools that act on the player: possessing a creature
 //! ([`crate::possess`]), the grappling hook and blink ([`crate::tools`]).
@@ -75,8 +79,11 @@
 //! the stroke of a brush, then the one before, and so on.
 //! (Not while driving: Z changes gear then.)
 
+use std::sync::Arc;
+
 use bevy::prelude::*;
 
+use crate::edit::hand::{Library, Taken};
 use crate::input::{Action, Keys};
 use crate::collision::{CollisionWorld, Form, Hit, Obb, closest_segment_box, depenetrate_along};
 use crate::combat::Weapon;
@@ -88,6 +95,7 @@ use crate::pickups::{self, FLOAT, Loot, PickupAssets};
 use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::kits::Kit;
 use crate::procedural::pull::Frame;
 use crate::procedural::warp::{self, Map};
 use crate::rooms::Fit;
@@ -307,6 +315,14 @@ pub enum Spawnable {
     /// ([`crate::edit`]).
     Addition(Addition),
     Erase,
+    /// The tools that move a piece that's up, change what it's made of, and
+    /// make it whole again; several pieces put up at once, and the player's
+    /// own such ([`crate::edit::hand`]).
+    Move,
+    Paint,
+    Mend,
+    Kit(Kit),
+    Blueprint,
     /// The terrain tools: a brush that reshapes the ground while right
     /// click's held, and a ball cut out of the world at a click.
     Brush(Brush),
@@ -331,7 +347,8 @@ impl Spawnable {
         + Addition::ALL.len()
         + Fit::ALL.len()
         + Brush::ALL.len()
-        + 8;
+        + Kit::ALL.len()
+        + 12;
     /// In the order of the number keys (for the first nine).
     pub const ALL: [Spawnable; Spawnable::COUNT] = [
         Spawnable::Cube,
@@ -412,7 +429,18 @@ impl Spawnable {
         Spawnable::Addition(Addition::Pillar),
         Spawnable::Addition(Addition::Arch),
         Spawnable::Addition(Addition::Fence),
+        Spawnable::Move,
+        Spawnable::Paint,
+        Spawnable::Mend,
         Spawnable::Erase,
+        Spawnable::Kit(Kit::Hut),
+        Spawnable::Kit(Kit::Bunker),
+        Spawnable::Kit(Kit::Watchtower),
+        Spawnable::Kit(Kit::StairTower),
+        Spawnable::Kit(Kit::Footbridge),
+        Spawnable::Kit(Kit::Gatehouse),
+        Spawnable::Kit(Kit::Fort),
+        Spawnable::Blueprint,
         Spawnable::Fit(Fit::Room),
         Spawnable::Fit(Fit::Wall),
         Spawnable::Fit(Fit::Stairs),
@@ -452,6 +480,11 @@ impl Spawnable {
             Spawnable::Structure(structure) => structure.name(),
             Spawnable::Addition(piece) => piece.name(),
             Spawnable::Erase => "Erase",
+            Spawnable::Move => "Move",
+            Spawnable::Paint => "Paint",
+            Spawnable::Mend => "Mend",
+            Spawnable::Kit(kit) => kit.name(),
+            Spawnable::Blueprint => "Own blueprint",
             Spawnable::Brush(brush) => brush.name(),
             Spawnable::Cut => "Cut",
             Spawnable::Fit(tool) => tool.name(),
@@ -488,7 +521,12 @@ impl Spawnable {
             Spawnable::Blink => "hold {alt} to see where you'd go, let go to be there in a flash",
             Spawnable::Structure(structure) => structure.about(),
             Spawnable::Addition(piece) => piece.about(),
-            Spawnable::Erase => "{alt} a piece you've put up (a wall, a floor, stairs...) to take it down",
+            Spawnable::Erase => "{alt} a piece you've put up (a wall, a floor, stairs...) to take it down; with {sprint}, everything joined to it",
+            Spawnable::Move => "{alt} a piece you've put up to pick it up, and again to put it down; with {sprint}, with everything joined to it",
+            Spawnable::Paint => "{alt} a piece you've put up to make it of something else; with {sprint}, everything joined to it",
+            Spawnable::Mend => "{alt} a piece or a building with holes in it to make it whole; with {sprint}, everything joined to it",
+            Spawnable::Kit(kit) => kit.about(),
+            Spawnable::Blueprint => "what you've copied ({sprint} and {build_copy} at anything you've built), put up again, all of it at a click",
             Spawnable::Brush(brush) => brush.about(),
             Spawnable::Cut => "{alt} to cut a hole where the crosshair points, in the ground or anything built: a ball, a block (a doorway, a window, a cellar) or a round one, right through or as deep as you like",
             Spawnable::Fit(tool) => tool.about(),
@@ -500,7 +538,7 @@ impl Spawnable {
     /// click to put something down), rather than put something down.
     pub fn tool(self) -> bool {
         let old = matches!(self, Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink);
-        old || matches!(self, Spawnable::Structure(Structure::Bridge) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) | Spawnable::Warp)
+        old || matches!(self, Spawnable::Structure(Structure::Bridge) | Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) | Spawnable::Warp)
     }
 
     /// A tool that sees to its own clicks (and holds), rather than acting
@@ -511,13 +549,14 @@ impl Spawnable {
 
     /// One that changes the world itself: [`crate::edit`] sees to it.
     pub fn edits(self) -> bool {
-        matches!(self, Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_))
+        let builds = matches!(self, Spawnable::Addition(_) | Spawnable::Kit(_) | Spawnable::Blueprint | Spawnable::Move | Spawnable::Paint | Spawnable::Mend);
+        builds || matches!(self, Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_))
     }
 
     /// One a click puts down just once, however long it's held (and never
     /// several at a time): something built, a piece of the world.
     pub fn single(self) -> bool {
-        matches!(self, Spawnable::Structure(_) | Spawnable::Addition(_))
+        matches!(self, Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Kit(_) | Spawnable::Blueprint)
     }
 
     /// One that can be dragged to size ([`SpawnSettings::drag`]): a piece
@@ -534,6 +573,7 @@ impl Spawnable {
             Spawnable::Cube | Spawnable::Prop(_) => shape.size() + 0.3,
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => 1.0,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => 1.0,
+            Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Kit(_) | Spawnable::Blueprint => 1.0,
             Spawnable::Creature(Species::Centipede) => 2.4,
             Spawnable::Creature(Species::Brute | Species::Stalker) => 2.0,
             Spawnable::Creature(_) => 1.4,
@@ -584,13 +624,14 @@ pub enum SpawnPage {
     Joints,
     Structures,
     Building,
+    Blueprints,
     Rooms,
     Terrain,
     Tools,
 }
 
 impl SpawnPage {
-    pub const ALL: [SpawnPage; 12] = [
+    pub const ALL: [SpawnPage; 13] = [
         SpawnPage::Creatures,
         SpawnPage::Wildlife,
         SpawnPage::Vehicles,
@@ -600,6 +641,7 @@ impl SpawnPage {
         SpawnPage::Joints,
         SpawnPage::Structures,
         SpawnPage::Building,
+        SpawnPage::Blueprints,
         SpawnPage::Rooms,
         SpawnPage::Terrain,
         SpawnPage::Tools,
@@ -616,6 +658,7 @@ impl SpawnPage {
             SpawnPage::Joints => "Joints",
             SpawnPage::Structures => "Structures",
             SpawnPage::Building => "Building",
+            SpawnPage::Blueprints => "Blueprints",
             SpawnPage::Rooms => "Rooms",
             SpawnPage::Terrain => "Terrain",
             SpawnPage::Tools => "Tools",
@@ -643,7 +686,8 @@ impl SpawnPage {
             Spawnable::Cube | Spawnable::Prop(_) => SpawnPage::Props,
             Spawnable::Joint(_) | Spawnable::Unjoin => SpawnPage::Joints,
             Spawnable::Structure(_) => SpawnPage::Structures,
-            Spawnable::Addition(_) | Spawnable::Erase => SpawnPage::Building,
+            Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend => SpawnPage::Building,
+            Spawnable::Kit(_) | Spawnable::Blueprint => SpawnPage::Blueprints,
             Spawnable::Brush(_) | Spawnable::Cut => SpawnPage::Terrain,
             Spawnable::Fit(_) => SpawnPage::Rooms,
             Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp | Spawnable::Remove => SpawnPage::Tools,
@@ -771,13 +815,33 @@ pub struct SpawnSettings {
     pub from: Option<Vec3>,
     /// The pieces of the world: what they look made of, how big (across,
     /// up and away, m), how thick a wall or a floor, how far above where
-    /// the crosshair points they go, and whether they're squared up (turned
-    /// to the nearest eighth of a turn, on a grid of half metres).
+    /// the crosshair points they go and how far round from square to the
+    /// view (radians), whether they're squared up (turned
+    /// to the nearest eighth of a turn, on a grid of half metres), and
+    /// whether they're drawn to those already up
+    /// ([`crate::procedural::snap`]).
     pub mat: Mat,
     pub span: Vec3,
     pub thick: f32,
     pub lift: f32,
+    pub turn: f32,
     pub snap: bool,
+    pub magnet: bool,
+    /// The player's own blueprint (what they last copied, or took from
+    /// those they've kept), and how many times it's been another; those
+    /// kept, and the name the next is to be kept by.
+    pub blueprint: Arc<Vec<Plan>>,
+    pub copied: u32,
+    pub library: Library,
+    pub naming: String,
+    /// What the "Move" tool has picked up, in a word or two (none: nothing;
+    /// put to none, it goes back where it was); and whether everything
+    /// spawned has just been removed, that with it.
+    pub carrying: Option<String>,
+    pub wiped: bool,
+    /// One of the building tools is in the spawn tool's hand, and the keys
+    /// that work it are its own ([`crate::edit::hand::steer`]).
+    pub steered: bool,
     /// Whether the tools that can be are dragged to size: what's put up
     /// goes from where the right button's pressed to where it's let go
     /// ([`Spawnable::drags`]). The sight (from where, which way) when the
@@ -864,7 +928,16 @@ impl Default for SpawnSettings {
             span: Vec3::new(4.0, 3.0, 4.0),
             thick: 0.3,
             lift: 0.0,
+            turn: 0.0,
             snap: false,
+            magnet: true,
+            blueprint: Arc::default(),
+            copied: 0,
+            library: Library::default(),
+            naming: String::new(),
+            carrying: None,
+            wiped: false,
+            steered: false,
             drag: true,
             pressed: None,
             dragged: None,
@@ -1012,10 +1085,11 @@ pub enum Undo {
     /// What was spawned at once.
     Spawned(Spawnable, Vec<Entity>),
     Joined(Joint, ImpulseJointHandle),
-    /// A piece of the world taken down (as it was planned, and the entity
-    /// it was), and a stroke of a terrain tool (by its number):
+    /// Pieces of the world taken down, moved, painted or mended (those that
+    /// are there now for it, those there were, and what to say of taking it
+    /// back), and a stroke of a terrain tool (by its number):
     /// [`crate::edit`] puts them back.
-    Erased(Plan, Entity),
+    Changed { now: Vec<Entity>, was: Vec<Taken>, what: &'static str },
     Shaped(u32),
     /// A building changed by a room tool (which, and as it was before):
     /// [`crate::rooms`] puts it back.
@@ -1033,11 +1107,28 @@ impl Plugin for SpawnPlugin {
         // asked for and taken back here is known.)
         app.init_resource::<SpawnSettings>()
             .init_resource::<crate::edit::Edits>()
+            .init_resource::<crate::edit::hand::Ghost>()
             .init_gizmo_group::<crate::rooms::Through>()
-            .add_systems(Startup, crate::rooms::through)
+            .add_systems(Startup, (crate::rooms::through, crate::edit::hand::stock))
             .add_systems(
                 Update,
-                (keys, picker, spawn, warp_tool, crate::rooms::work, crate::edit::work, crate::edit::solidify, preview, show_warp, crate::edit::show, crate::rooms::show).chain().after(PhysicsSet),
+                (
+                    crate::edit::hand::steer,
+                    keys,
+                    picker,
+                    spawn,
+                    warp_tool,
+                    crate::rooms::work,
+                    crate::edit::work,
+                    crate::edit::solidify,
+                    preview,
+                    show_warp,
+                    crate::edit::show,
+                    crate::edit::hand::haunt,
+                    crate::rooms::show,
+                )
+                    .chain()
+                    .after(PhysicsSet),
             );
     }
 }
@@ -1327,6 +1418,7 @@ pub fn place(
         // (Built, put up and reshaped in ways of their own: [`erect`],
         // [`crate::edit`].)
         Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => None,
+        Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Kit(_) | Spawnable::Blueprint => None,
         Spawnable::Cube | Spawnable::Prop(_) => {
             // Square to the view, clear of everything by its bounding box.
             let rot = stood(kind, frame, yaw);
@@ -1497,10 +1589,13 @@ fn spawn(
             commands.entity(e).despawn();
         }
         settings.history.clear();
+        settings.wiped |= clear;
     }
     if std::mem::take(&mut settings.undo) {
         let settings = &mut *settings;
-        let note = undo(&mut commands, &mut settings.history, &mut settings.unmade, &mut props, &spawned);
+        // (What's been picked up to be moved: first of all, back where it
+        // was.)
+        let note = if settings.carrying.take().is_some() { "Put it back where it was".to_string() } else { undo(&mut commands, &mut settings.history, &mut settings.unmade, &mut props, &spawned) };
         settings.note = Some((note, 2.0));
     }
     // The first thing for a joint went, or another tool was picked; the
@@ -1585,6 +1680,7 @@ fn spawn(
             }
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => return,
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => return,
+            Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Kit(_) | Spawnable::Blueprint => return,
         };
         commands.entity(entity).insert(Spawned(kind));
         made.push(entity);
@@ -1609,10 +1705,13 @@ pub(crate) fn remember(history: &mut Vec<Undo>, done: Undo) {
 fn undo(commands: &mut Commands, history: &mut Vec<Undo>, unmade: &mut Vec<Undo>, props: &mut Props, spawned: &Query<(Entity, &Spawned)>) -> String {
     while let Some(done) = history.pop() {
         match done {
-            Undo::Erased(plan, was) => {
-                let name = plan.kind.name().to_lowercase();
-                unmade.push(Undo::Erased(plan, was));
-                return format!("Put the {name} back");
+            Undo::Changed { now, was, what } => {
+                // (Not if all that's there for it has gone since.)
+                if !now.is_empty() && !now.iter().any(|e| spawned.contains(*e)) {
+                    continue;
+                }
+                unmade.push(Undo::Changed { now, was, what });
+                return what.to_string();
             }
             Undo::Shaped(stroke) => {
                 unmade.push(Undo::Shaped(stroke));
@@ -1631,7 +1730,7 @@ fn undo(commands: &mut Commands, history: &mut Vec<Undo>, unmade: &mut Vec<Undo>
                     commands.entity(e).despawn();
                 }
                 let name = kind.name().to_lowercase();
-                return if left.len() == 1 { format!("Took back the {name}") } else { format!("Took back {} × {name}", left.len()) };
+                return if left.len() == 1 || kind.single() { format!("Took back the {name}") } else { format!("Took back {} × {name}", left.len()) };
             }
             Undo::Joined(joint, handle) => {
                 if props.physics.world.impulse_joints.get(handle).is_none() {
@@ -2382,6 +2481,7 @@ fn preview(
             }
             Spawnable::Joint(_) | Spawnable::Unjoin | Spawnable::Remove | Spawnable::Possess | Spawnable::Grapple | Spawnable::Blink | Spawnable::Warp => {}
             Spawnable::Structure(_) | Spawnable::Addition(_) | Spawnable::Erase | Spawnable::Brush(_) | Spawnable::Cut | Spawnable::Fit(_) => {}
+            Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Kit(_) | Spawnable::Blueprint => {}
         }
     }
 }
@@ -2569,7 +2669,8 @@ mod tests {
     fn the_new_pages_hold_what_is_built_put_up_and_reshaped_and_every_name_is_its_own() {
         use Spawnable::{Addition as Piece, Brush as Tool, Structure as Built};
         assert_eq!(SpawnPage::Structures.items().len(), Structure::ALL.len());
-        assert_eq!(SpawnPage::Building.items().len(), Addition::ALL.len() + 1);
+        assert_eq!(SpawnPage::Building.items().len(), Addition::ALL.len() + 4);
+        assert_eq!(SpawnPage::Blueprints.items().len(), Kit::ALL.len() + 1);
         assert_eq!(SpawnPage::Terrain.items(), [Tool(Brush::Raise), Tool(Brush::Lower), Tool(Brush::Flatten), Tool(Brush::Smooth), Spawnable::Cut]);
         assert_eq!(SpawnPage::Rooms.items(), Fit::ALL.map(Spawnable::Fit));
         assert_eq!([SpawnPage::named("struct"), SpawnPage::named("BUILD"), SpawnPage::named("terrain"), SpawnPage::named("tools")], [Some(SpawnPage::Structures), Some(SpawnPage::Building), Some(SpawnPage::Terrain), Some(SpawnPage::Tools)]);
@@ -2578,20 +2679,22 @@ mod tests {
         // none of them called what anything else is, whatever's done with
         // spaces and capitals.
         let plain = |k: &Spawnable| k.name().replace(' ', "").to_lowercase();
-        for a in Spawnable::ALL.iter().filter(|k| matches!(k, Built(_) | Piece(_) | Tool(_) | Spawnable::Erase | Spawnable::Cut | Spawnable::Fit(_))) {
+        for a in Spawnable::ALL.iter().filter(|k| k.edits() || matches!(k, Built(_))) {
             assert_eq!(Spawnable::ALL.iter().filter(|b| plain(a) == plain(b)).count(), 1, "more than one called {}", a.name());
         }
-        // What a click does with each: a structure or a piece once, however
-        // long it's held; the bridge, Erase, Cut and the room tools as
-        // tools, a click each; the brushes for themselves; the world's own
+        // What a click does with each: a structure, a piece or a blueprint
+        // once, however long it's held; the bridge, Erase, Move, Paint,
+        // Mend, Cut and the room tools as tools, a click each; the brushes for themselves; the world's own
         // left to the world's tools.
         for kind in Spawnable::ALL {
             let (built, piece, brush, fit) = (matches!(kind, Built(_)), matches!(kind, Piece(_)), matches!(kind, Tool(_)), matches!(kind, Spawnable::Fit(_)));
             let bridge = kind == Built(Structure::Bridge);
+            let piece = piece || matches!(kind, Spawnable::Kit(_) | Spawnable::Blueprint);
+            let once = matches!(kind, Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Cut);
             assert_eq!(kind.single(), built || piece, "{kind:?}");
-            assert_eq!(kind.edits(), piece || brush || fit || matches!(kind, Spawnable::Erase | Spawnable::Cut), "{kind:?}");
+            assert_eq!(kind.edits(), piece || brush || fit || once, "{kind:?}");
             assert!(!brush || (kind.tool() && kind.own_clicks()), "{kind:?}");
-            assert!(!(bridge || fit || matches!(kind, Spawnable::Erase | Spawnable::Cut)) || (kind.tool() && !kind.own_clicks()), "{kind:?}");
+            assert!(!(bridge || fit || once) || (kind.tool() && !kind.own_clicks()), "{kind:?}");
             assert!(!(built && !bridge || piece) || !kind.tool(), "{kind:?}");
         }
         let mut s = SpawnSettings::default();

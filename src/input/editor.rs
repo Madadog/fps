@@ -324,8 +324,9 @@ fn waiting(ctx: &egui::Context, binds: &mut Bindings, listening: &mut Option<Lis
 pub fn help(c: &Controls, device: Device) -> String {
     let mut lines = Vec::new();
     for category in Category::ALL {
-        // (Looking about is the mouse's, or the stick's.)
-        if category == Category::Looking || category == Category::Gravity || category == Category::Vehicles {
+        // (Looking about is the mouse's, or the stick's; what works a
+        // building tool's said with it in hand.)
+        if category == Category::Looking || category == Category::Building || category == Category::Gravity || category == Category::Vehicles {
             continue;
         }
         let mut parts = Vec::new();

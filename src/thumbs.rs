@@ -28,6 +28,7 @@ use crate::models::ModelAssets;
 use crate::physics::{Joint, Shape, Stuff};
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::kits::Kit;
 use crate::props::PropAssets;
 use crate::rooms::Fit;
 use crate::spawn::{Brush, PropKind, SpawnSettings, Spawnable, Structure};
@@ -80,6 +81,7 @@ pub enum Model {
     Vehicle(Kind),
     Structure(Structure),
     Addition(Addition),
+    Kit(Kit),
 }
 
 /// Where a kind's picture is: in the atlas, or a pickup's picture or an
@@ -124,6 +126,11 @@ pub fn picture(kind: Spawnable, side: Side) -> Picture {
         Spawnable::Structure(structure) => Picture::Model(Model::Structure(structure)),
         Spawnable::Addition(piece) => Picture::Model(Model::Addition(piece)),
         Spawnable::Erase => Picture::Icon("erase"),
+        Spawnable::Move => Picture::Icon("move"),
+        Spawnable::Paint => Picture::Icon("paint"),
+        Spawnable::Mend => Picture::Icon("mend"),
+        Spawnable::Kit(kit) => Picture::Model(Model::Kit(kit)),
+        Spawnable::Blueprint => Picture::Icon("blueprint"),
         Spawnable::Brush(brush) => Picture::Icon(match brush {
             Brush::Raise => "raise",
             Brush::Lower => "lower",
@@ -200,6 +207,7 @@ pub fn models() -> Vec<Model> {
     all.extend(Kind::ALL.map(Model::Vehicle));
     all.extend(Structure::ALL.map(Model::Structure));
     all.extend(Addition::ALL.map(Model::Addition));
+    all.extend(Kit::ALL.map(Model::Kit));
     all
 }
 
@@ -384,9 +392,15 @@ fn studio(
                         }
                         root
                     }
-                    Model::Addition(kind) => {
+                    Model::Addition(_) | Model::Kit(_) => {
                         let root = commands.spawn((Transform::default(), Visibility::default(), layers.clone())).id();
-                        for (mat, buf) in sample(kind).build().meshes {
+                        // (A blueprint's: its front, towards +z, seen.)
+                        let plans = match model {
+                            Model::Addition(kind) => vec![sample(kind)],
+                            Model::Kit(kit) => kit.plans(kit.mat()),
+                            _ => Vec::new(),
+                        };
+                        for (mat, buf) in crate::edit::hand::drawn(plans.iter().map(|p| p.build().meshes)) {
                             let look = (Mesh3d(meshes.add(crate::models::into_mesh(buf))), MeshMaterial3d(world.procedural[mat as usize].clone()));
                             commands.spawn((look, Transform::default(), ChildOf(root), layers.clone()));
                         }

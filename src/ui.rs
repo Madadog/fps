@@ -1,5 +1,7 @@
 //! Settings menu, spawn menu, HUD and win dialog (egui).
 
+use std::sync::Arc;
+
 use bevy::diagnostic::{DiagnosticsStore, FrameTimeDiagnosticsPlugin};
 use bevy::prelude::*;
 use bevy_egui::{EguiContexts, egui};
@@ -945,6 +947,88 @@ fn made_of(ui: &mut egui::Ui, s: &mut SpawnSettings) {
     });
 }
 
+/// What the pieces' options say of working them in hand.
+const WORKED: &str = "With the spawn tool in hand: {build_higher} and {build_lower} raise and lower it, {build_turn} turns it, {build_grid} is for the magnet and the grid, {build_copy} copies what's there.";
+
+/// What it's made of.
+fn walls_of(ui: &mut egui::Ui, s: &mut SpawnSettings) {
+    use crate::procedural::additions::{MATS, mat_name};
+    row(ui, "Made of", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            for mat in MATS {
+                ui.selectable_value(&mut s.mat, mat, mat_name(mat));
+            }
+        });
+    });
+}
+
+/// How what's put up is put: how high, how far round, and what it's lined
+/// up with.
+fn put_options(ui: &mut egui::Ui, s: &mut SpawnSettings, drags: bool) {
+    row(ui, "Placed", |ui| {
+        ui.horizontal(|ui| {
+            ui.spacing_mut().slider_width = 70.0;
+            ui.add(egui::Slider::new(&mut s.lift, -4.0..=30.0).text("lift").fixed_decimals(2)).on_hover_text("How far above where the crosshair points (below, under zero)");
+            let mut round = s.turn.to_degrees();
+            if ui.add(egui::Slider::new(&mut round, 0.0..=345.0).step_by(15.0).text("turned").suffix("°").fixed_decimals(0)).on_hover_text("How far round from square to the view").changed() {
+                s.turn = round.to_radians();
+            }
+        });
+    });
+    row(ui, "", |ui| {
+        ui.horizontal(|ui| {
+            ui.checkbox(&mut s.magnet, "magnet").on_hover_text("Drawn to the pieces already up: square to them, flush with their edges, up against them");
+            ui.checkbox(&mut s.snap, "grid align").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
+            if drags {
+                ui.checkbox(&mut s.drag, "drag to size").on_hover_text(told(DRAG_TO_SIZE, s.picker.wielded));
+            }
+        });
+    });
+}
+
+/// The player's own blueprints: the one copied, to be kept by a name; and
+/// those kept, to be taken out again or thrown away.
+fn blueprint_options(ui: &mut egui::Ui, s: &mut SpawnSettings) {
+    row(ui, "Copied", |ui| {
+        ui.horizontal(|ui| {
+            let n = s.blueprint.len();
+            ui.label(egui::RichText::new(match n { 0 => "nothing yet".to_string(), 1 => "1 piece".to_string(), n => format!("{n} pieces") }).weak());
+            let named = ui.add_enabled(n > 0, egui::TextEdit::singleline(&mut s.naming).hint_text("name").desired_width(130.0).char_limit(crate::edit::hand::Library::NAME));
+            let entered = named.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(n > 0 && !s.naming.trim().is_empty(), egui::Button::new("Keep")).on_hover_text("Kept by that name from one time you play to the next").clicked() || entered && n > 0 {
+                let said = s.library.keep(&s.naming, s.blueprint.clone());
+                s.note = Some((said, 2.0));
+            }
+        });
+    });
+    if s.library.kept.is_empty() {
+        return;
+    }
+    row(ui, "Kept", |ui| {
+        ui.horizontal_wrapped(|ui| {
+            let (mut taken, mut thrown) = (None, None);
+            for (k, (name, plans)) in s.library.kept.iter().enumerate() {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                let one = ui.selectable_label(Arc::ptr_eq(plans, &s.blueprint), name).on_hover_text(format!("{} pieces: take it out, to put up", plans.len()));
+                if one.clicked() {
+                    taken = Some(k);
+                }
+                if ui.small_button("×").on_hover_text(format!("Throw “{name}” away")).clicked() {
+                    thrown = Some(k);
+                }
+                ui.add_space(6.0);
+            }
+            if let Some(k) = taken {
+                (s.naming, s.blueprint) = s.library.kept[k].clone();
+                s.copied = s.copied.wrapping_add(1);
+            }
+            if let Some(k) = thrown {
+                s.library.drop(k);
+            }
+        });
+    });
+}
+
 /// The options that go with `kind`: the Spawn button and how many, for all
 /// but the tools (one at a time, for what's built and put up); a crate's
 /// size; a centipede's segments; a creature's side, and what it carries if
@@ -1150,14 +1234,7 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                 }
             }
             Spawnable::Addition(piece) => {
-                use crate::procedural::additions::{MATS, mat_name};
-                row(ui, "Made of", |ui| {
-                    ui.horizontal_wrapped(|ui| {
-                        for mat in MATS {
-                            ui.selectable_value(&mut s.mat, mat, mat_name(mat));
-                        }
-                    });
-                });
+                walls_of(ui, s);
                 row(ui, "Size", |ui| {
                     ui.horizontal(|ui| {
                         ui.spacing_mut().slider_width = 70.0;
@@ -1165,25 +1242,34 @@ fn spawn_options(ui: &mut egui::Ui, s: &mut SpawnSettings, kind: Spawnable) {
                         for (k, axis) in ["w", "h", "l"].iter().enumerate().filter(|(k, _)| has[*k]) {
                             ui.add(egui::Slider::new(&mut s.span[k], 0.25..=40.0).prefix(*axis).fixed_decimals(2).logarithmic(true));
                         }
-                    });
-                });
-                row(ui, "Placed", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().slider_width = 70.0;
                         if piece.has_thickness() {
                             ui.add(egui::Slider::new(&mut s.thick, 0.05..=3.0).text("thick").fixed_decimals(2).logarithmic(true));
                         }
-                        ui.add(egui::Slider::new(&mut s.lift, -4.0..=30.0).text("lift").fixed_decimals(1)).on_hover_text("How far above where the crosshair points (below, under zero)");
                     });
                 });
-                row(ui, "", |ui| {
-                    ui.horizontal(|ui| {
-                        ui.checkbox(&mut s.snap, "grid align").on_hover_text("Turned to the nearest eighth of a turn, on a grid of half metres: so pieces line up");
-                        ui.checkbox(&mut s.drag, "drag to size").on_hover_text(told(DRAG_TO_SIZE, s.picker.wielded));
-                    });
-                });
+                put_options(ui, s, true);
+                note = Some(WORKED);
             }
-            Spawnable::Erase => note = Some("{Alt} a piece you've put up to take it down ({undo} puts it back)."),
+            Spawnable::Kit(_) => {
+                walls_of(ui, s);
+                put_options(ui, s, false);
+                note = Some(WORKED);
+            }
+            Spawnable::Blueprint => {
+                blueprint_options(ui, s);
+                put_options(ui, s, false);
+                note = Some("With a building tool in hand, {sprint} and {build_copy} at anything you've built copies all of it that's joined, to put up again here.");
+            }
+            Spawnable::Paint => {
+                walls_of(ui, s);
+                note = Some("{Alt} a piece you've put up to make it of this ({sprint}: everything joined to it). In hand, {build_higher} and {build_lower} go through them, and {build_copy} takes a piece's.");
+            }
+            Spawnable::Move => {
+                put_options(ui, s, false);
+                note = Some("{Alt} a piece you've put up to pick it up ({sprint}: with everything joined to it), then where it's to go. {undo} puts it back.");
+            }
+            Spawnable::Mend => note = Some("{Alt} a piece or a building with holes in it to make it whole again ({sprint}: everything joined to it)."),
+            Spawnable::Erase => note = Some("{Alt} a piece you've put up to take it down ({sprint}: everything joined to it). {undo} puts it back."),
             Spawnable::Fit(tool) => {
                 if tool != crate::rooms::Fit::Remove {
                     row(ui, "Placed", |ui| {

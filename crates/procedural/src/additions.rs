@@ -135,7 +135,8 @@ pub fn mat_name(mat: Mat) -> &'static str {
     }
 }
 
-fn tint(mat: Mat) -> LinearRgba {
+/// The colour something built of `mat` is tinted.
+pub fn tint(mat: Mat) -> LinearRgba {
     match mat {
         Mat::Stone => srgb(0.68, 0.66, 0.62),
         Mat::Brick => srgb(0.74, 0.62, 0.55),

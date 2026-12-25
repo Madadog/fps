@@ -71,6 +71,7 @@
 //! there at all ([`crate::rooms`]).
 
 pub(crate) mod bites;
+pub(crate) mod hand;
 
 use std::collections::{HashMap, HashSet};
 
@@ -87,13 +88,16 @@ use crate::player::{HALF, MoveMode, Player, RADIUS};
 use crate::possess::Possession;
 use crate::procedural::Mat;
 use crate::procedural::additions::{Addition, Plan};
+use crate::procedural::kits::{bounds, place_of};
 use crate::procedural::pull::{Field, Frame};
 use crate::procedural::reshape::{self, Dab, Grid, TILE};
 use crate::props::Props;
-use crate::spawn::{Brush, REACH, SpawnSettings, Spawnable, Spawned, Undo};
+use crate::procedural::snap::{self, Place};
+use crate::spawn::{Brush, REACH, SpawnPage, SpawnSettings, Spawnable, Spawned, Undo};
 use crate::{CurrentWorld, GameState, Level, MazeAssets, MazeEntity, PlayerSettings};
 
 use bites::{Built, Soft};
+use hand::{Carried, Ghost, Kept, Of, Stand};
 
 /// One of the world's meshes as it was made (all but its water), from
 /// where to where across it reaches: what the terrain tools take the part
@@ -145,14 +149,24 @@ struct Tile {
 
 /// A piece put up: its number, the entity it's drawn under (gone: the
 /// piece is to go), how it was planned, which of the collision world's
-/// triangles are its own, and the meshes that draw it (with what each is
-/// made of).
-struct Piece {
+/// triangles are its own (and how many of them, the first, it was put up
+/// with), whether it had holes in it even then ([`hand::Kept`]), and the
+/// meshes that draw it (with what each is made of).
+pub(crate) struct Piece {
     id: u32,
     root: Entity,
     plan: Plan,
     tris: Vec<u32>,
+    whole: usize,
+    marred: bool,
     meshes: Vec<(Handle<Mesh>, Mat)>,
+}
+
+impl Piece {
+    /// Whether anything's been taken out of it since it was built.
+    fn marred(&self, world: &CollisionWorld) -> bool {
+        self.marred || self.tris[..self.whole].iter().any(|i| world.removed(*i))
+    }
 }
 
 /// A stroke of a brush (or a cut), and what it changed as it was before:
@@ -226,6 +240,10 @@ pub struct Edits {
     /// The pieces put up, and how many there have ever been.
     pieces: Vec<Piece>,
     numbered: u32,
+    /// What the "Move" tool has picked up, and how many times it's picked
+    /// anything up.
+    carried: Option<Carried>,
+    lifted: u32,
     /// The stroke being made, those made (to take back), and how many
     /// there have ever been.
     stroke: Option<Stroke>,
@@ -365,17 +383,20 @@ struct Draw<'a, 'w, 's, 'qw, 'qs> {
 
 /// Where a piece of the world would go, put up now as the options say:
 /// against what the crosshair's on (standing on a floor, off a wall by its
-/// own depth, in mid-air if nothing's in reach), square to the view; or why
-/// it can't (the player, or something that moves, is in the way). Dragged
+/// own depth, in mid-air if nothing's in reach), square to the view and
+/// turned from that as far as it's been turned; and why it can't go there,
+/// if it can't (the player, or something that moves, is in the way). Dragged
 /// (`from`: the sight when the button went down), it goes from what the
 /// crosshair was on then, square to the view then, to where the sight
 /// now meets the level through there: as wide as it's been dragged across
 /// and, if it has a length, as long as it's been dragged away. (A wall, a
-/// fence or an arch: from there to there, whichever way that is.) Seen
+/// fence or an arch: from there to there, whichever way that is.) With the
+/// magnet on it's turned square to a piece that's by it, and drawn to it
+/// and to those round it ([`snap::fit`]). Seen
 /// through warps, it goes where it's seen, on the far side, square to the
 /// view there; dragged, only as far as the sight goes on through the same
 /// warps (dragged out through others, or out of them: it can't be).
-pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player) -> Result<Plan, &'static str> {
+pub(crate) fn planned(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, edits: &Edits, world: &mut CollisionWorld, player: &Player) -> Result<(Plan, Option<&'static str>), &'static str> {
     let aimed = crate::spawn::aim_through(world, from.unwrap_or(player.sight()));
     let (point, normal, map) = (aimed.point, aimed.normal, aimed.map);
     // (Upright where it's put: off the level, along the field's up there,
@@ -408,70 +429,118 @@ pub fn plan(kind: Addition, s: &SpawnSettings, from: Option<(Vec3, Vec3)>, world
     let facing = if map.is_same() { player.frame.facing(player.yaw) } else { map.dir(player.frame.facing(player.yaw)) };
     let turned = match (run, from) {
         (Some(off), _) => (-off.z).atan2(off.x),
-        (None, Some(_)) if level => (-aimed.way.x).atan2(-aimed.way.z),
-        (None, Some(_)) => frame.yaw(aimed.way),
-        (None, None) if level && player.frame.level() && map.is_same() => player.yaw,
-        (None, None) => frame.yaw(facing),
+        (None, Some(_)) if level => (-aimed.way.x).atan2(-aimed.way.z) + s.turn,
+        (None, Some(_)) => frame.yaw(aimed.way) + s.turn,
+        (None, None) if level && player.frame.level() && map.is_same() => player.yaw + s.turn,
+        (None, None) => frame.yaw(facing) + s.turn,
     };
     let yaw = if s.snap { (turned / TURN).round() * TURN } else { turned };
-    let step = |v: f32| if s.snap { (v / GRID).round() * GRID } else { v };
     let mut plan = Plan { kind, mat: s.mat, size: s.span, thick: s.thick, base: Vec3::ZERO, yaw, tilt: frame.0 };
-    // Across, and away.
-    let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
-    let far = |way: Vec3| drawn.map(|off| off.dot(way)).filter(|d| d.abs() >= DRAGGED).map(|d| step(d).abs().max(0.25).copysign(d));
-    let (wide, long) = (far(across), far(away).filter(|_| kind.has_length()));
-    (plan.size.x, plan.size.z) = (wide.map_or(plan.size.x, f32::abs), long.map_or(plan.size.z, f32::abs));
-    let (half, rot) = (plan.half(), plan.rot());
-    let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
-    let mut middle = point + normal * reach + up * s.lift;
-    // (On the grid: across, in the frame's own axes.)
-    let squared = |p: Vec3, high: Vec3| {
-        let (l, h) = (flat(p), flat(high));
-        let on = Vec3::new(step(l.x), h.y, step(l.z));
-        if level { on } else { frame.out(on) }
+    // (Square to what's by where it's put; a wall being dragged out, only if
+    // that's all but the way it's dragged.)
+    let near = if s.magnet && !edits.pieces.is_empty() {
+        let long = drawn.map_or(0.0, Vec3::length);
+        edits.near(&Place { middle: point, rot: plan.rot(), half: plan.half().max(Vec3::splat(long)) })
+    } else {
+        Vec::new()
     };
-    if wide.is_some() || long.is_some() {
-        // (A corner of it where it began, on the grid; what of it wasn't
-        // dragged, about there.)
-        let corner = squared(point, middle);
-        middle = corner + across * (wide.unwrap_or(0.0) * 0.5) + away * (long.unwrap_or(0.0) * 0.5);
-    } else if s.snap {
-        middle = squared(middle, middle);
+    let square = hand::square(&Place { middle: point, rot: plan.rot(), half: plan.half() }, point, &near, if run.is_some() { ALONG } else { SQUARE });
+    if let Some(rot) = square {
+        (plan.tilt, plan.yaw) = hand::pose(rot, level);
     }
-    plan.base = middle - up * half.y;
-    let obb = Obb { pos: middle, rot, half, vel: Vec3::ZERO, spin: Vec3::ZERO, mass: 1.0, form: Form::Cuboid };
-    if !player.clear_of(&obb) {
-        return Err("You're in the way");
+    // Across, and away: as far as it's dragged; its middle, for that. (On
+    // the grid, if it's to be: across, in the frame's own axes.)
+    let lay = |grid: bool| {
+        let step = |v: f32| if grid { (v / GRID).round() * GRID } else { v };
+        let (across, away) = (plan.rot() * Vec3::X, plan.rot() * Vec3::NEG_Z);
+        let far = |way: Vec3| drawn.map(|off| off.dot(way)).filter(|d| d.abs() >= DRAGGED).map(|d| step(d).abs().max(0.25).copysign(d));
+        let (wide, long) = (far(across), far(away).filter(|_| kind.has_length()));
+        let mut plan = plan;
+        (plan.size.x, plan.size.z) = (wide.map_or(plan.size.x, f32::abs), long.map_or(plan.size.z, f32::abs));
+        let (half, rot) = (plan.half(), plan.rot());
+        let reach: f32 = (0..3).map(|i| half[i] * (rot * Vec3::AXES[i]).dot(normal).abs()).sum();
+        let mut middle = point + normal * reach + up * s.lift;
+        let squared = |p: Vec3, high: Vec3| {
+            let (l, h) = (flat(p), flat(high));
+            let on = Vec3::new(step(l.x), h.y, step(l.z));
+            if level { on } else { frame.out(on) }
+        };
+        if wide.is_some() || long.is_some() {
+            // (A corner of it where it began, on the grid; what of it wasn't
+            // dragged, about there.)
+            let corner = squared(point, middle);
+            middle = corner + across * (wide.unwrap_or(0.0) * 0.5) + away * (long.unwrap_or(0.0) * 0.5);
+        } else if grid {
+            middle = squared(middle, middle);
+        }
+        (plan, middle, (wide.is_some(), long.is_some()))
+    };
+    let (mut plan, mut middle, stretched) = lay(s.snap && square.is_none());
+    if square.is_some() {
+        let held = Place { middle, rot: plan.rot(), half: plan.half() };
+        match snap::fit(&held, stretched, &near, s.snap.then_some(GRID)) {
+            Some(place) => {
+                middle = place.middle;
+                if stretched.0 {
+                    plan.size.x = place.half.x * 2.0;
+                }
+                if stretched.1 {
+                    plan.size.z = place.half.z * 2.0;
+                }
+            }
+            None if s.snap => (plan, middle, _) = lay(true),
+            None => {}
+        }
     }
-    if physics::overlaps_boxes(world, &obb) {
-        return Err("Something's in the way");
-    }
-    Ok(plan)
+    plan.base = middle - up * plan.half().y;
+    let why = hand::blocked(&Place { middle, rot: plan.rot(), half: plan.half() }, world, player);
+    Ok((plan, why))
 }
+
+/// What's put up is turned no further than this (radians) to be square to
+/// what's by it; one dragged out along the way it's dragged, than this.
+const SQUARE: f32 = 0.7;
+const ALONG: f32 = 0.21;
 
 /// A piece put up as planned: part of the collision world, solid to the
 /// simulation, and drawn (a mesh for each thing it's made of, under one
 /// entity at its middle that's counted as spawned: when that goes, so does
 /// the piece).
 pub(crate) fn put_up(edits: &mut Edits, plan: Plan, world: &mut CollisionWorld, assets: &MazeAssets, commands: &mut Commands, meshes: &mut Assets<Mesh>) -> Entity {
-    let built = plan.build();
+    put_back(edits, &Kept::of(plan), world, assets, commands, meshes)
+}
+
+/// [`put_up`], of a piece as it's been kept: with the holes there were in
+/// it, if there were any.
+fn put_back(edits: &mut Edits, kept: &Kept, world: &mut CollisionWorld, assets: &MazeAssets, commands: &mut Commands, meshes: &mut Assets<Mesh>) -> Entity {
+    let plan = kept.plan;
+    let (drawn, solid, bare) = kept.build();
     edits.numbered += 1;
     let id = edits.numbered;
-    let first = world.add_triangles(&built.collision, id);
-    let tris = (first..first + built.collision.len() as u32).collect();
-    edits.unsettle(&built.collision);
+    let first = world.add_triangles(&solid, id);
+    let tris: Vec<u32> = (first..first + solid.len() as u32).collect();
+    for ((i, tri), color) in tris.iter().zip(&solid).zip(bare) {
+        if let Some(color) = color {
+            edits.lay_bare(*i, tri, color);
+        }
+    }
+    edits.unsettle(&solid);
+    // (Its meshes are made where it stands in the world.)
+    let parts: Vec<(Handle<Mesh>, Mat)> = drawn.into_iter().filter(|(_, buf)| !buf.indices.is_empty()).map(|(mat, buf)| (meshes.add(crate::models::into_mesh(buf)), mat)).collect();
+    let root = stand_up(edits, &plan, &parts, assets, commands);
+    edits.pieces.push(Piece { id, root, plan, whole: tris.len(), marred: kept.is_marred(), tris, meshes: parts });
+    root
+}
+
+/// What draws a piece, and the stretch it stands on looked to again.
+fn stand_up(edits: &mut Edits, plan: &Plan, parts: &[(Handle<Mesh>, Mat)], assets: &MazeAssets, commands: &mut Commands) -> Entity {
     let (half, middle) = (plan.half().length(), plan.middle());
     edits.stretch(middle.xz() - Vec2::splat(half), middle.xz() + Vec2::splat(half));
     let root = commands.spawn((MazeEntity, Spawned(Spawnable::Addition(plan.kind)), Transform::from_translation(middle), Visibility::default())).id();
-    let mut parts = Vec::new();
-    for (mat, buf) in built.meshes {
-        // (Its meshes are made where it stands in the world.)
-        let mesh = meshes.add(crate::models::into_mesh(buf));
-        parts.push((mesh.clone(), mat));
-        let look = (Mesh3d(mesh), MeshMaterial3d(assets.procedural[mat as usize].clone()));
+    for (mesh, mat) in parts {
+        let look = (Mesh3d(mesh.clone()), MeshMaterial3d(assets.procedural[*mat as usize].clone()));
         commands.spawn((crate::overlay::LevelMesh, look, Transform::from_translation(-middle), ChildOf(root)));
     }
-    edits.pieces.push(Piece { id, root, plan, tris, meshes: parts });
     root
 }
 
@@ -1222,6 +1291,7 @@ pub(crate) fn work(
     if current.is_changed() {
         *edits = Edits { bottom: current.bottom(), ..default() };
         settings.unmade.clear();
+        settings.carrying = None;
     }
     edits.two_faced = current.maze().is_some_and(|m| m.geo.dim == crate::geometry::Dim::Two);
     // (The ways and the world's reach are changed without it counting as a
@@ -1233,14 +1303,14 @@ pub(crate) fn work(
     let mut draw = Draw { commands: &mut commands, meshes: &mut meshes, surfaces: &surfaces, decals: &mut decals.0 };
     for done in std::mem::take(&mut settings.unmade) {
         match done {
-            Undo::Erased(plan, was) => {
-                let root = put_up(edits, plan, &mut world, &assets, draw.commands, draw.meshes);
-                // (Whatever put the piece up to begin with takes this one back.)
-                for entry in settings.history.iter_mut() {
-                    if let Undo::Spawned(_, things) = entry {
-                        things.iter_mut().filter(|e| **e == was).for_each(|e| *e = root);
+            Undo::Changed { now, was, .. } => {
+                for root in now {
+                    if let Some(k) = edits.pieces.iter().position(|p| p.root == root) {
+                        edits.take_down(k, &mut world);
+                        draw.commands.entity(root).try_despawn();
                     }
                 }
+                hand::restore(edits, was, &mut settings.history, &mut world, &assets, draw.commands);
             }
             Undo::Shaped(id) => {
                 if let Some(k) = edits.strokes.iter().position(|s| s.id == id) {
@@ -1255,6 +1325,13 @@ pub(crate) fn work(
             }
             _ => {}
         }
+    }
+    // What's being moved goes back where it was, with another tool picked
+    // (or Z); or with everything else, if that's all been removed.
+    let wiped = std::mem::take(&mut settings.wiped);
+    if edits.carrying() && (wiped || settings.carrying.is_none() || settings.chosen != Spawnable::Move) {
+        settings.carrying = None;
+        hand::put_away(edits, wiped, &mut settings.history, &mut world, &assets, draw.commands);
     }
     // Strokes that can't be taken back any more (what's been done was
     // cleared) needn't be kept.
@@ -1305,30 +1382,20 @@ fn tools(
     match settings.request.filter(|k| k.edits()) {
         Some(Spawnable::Addition(kind)) => {
             let from = settings.dragged.take();
-            settings.note = match plan(kind, settings, from, world, player) {
+            settings.note = match planned(kind, settings, from, edits, world, player).and_then(|(plan, why)| why.map_or(Ok(plan), Err)) {
                 Ok(plan) => {
                     let root = put_up(edits, plan, world, built.assets, draw.commands, draw.meshes);
-                    if let Level::Procedural(w) = &mut current.level {
-                        let (middle, half) = (plan.middle(), Vec3::splat(plan.half().length()));
-                        (w.min, w.max) = (w.min.min(middle - half), w.max.max(middle + half));
-                    }
+                    let (middle, half) = (plan.middle(), Vec3::splat(plan.half().length()));
+                    hand::grow(current, middle - half, middle + half);
                     crate::spawn::remember(&mut settings.history, Undo::Spawned(Spawnable::Addition(kind), vec![root]));
                     None
                 }
                 Err(why) => Some((why.to_string(), 2.0)),
             };
         }
-        Some(Spawnable::Erase) => {
-            let piece = pointed(world, player).and_then(|(_, tri)| edits.piece_of(world, tri)).map(|p| p.id);
-            settings.note = match piece.and_then(|id| edits.pieces.iter().position(|p| p.id == id)) {
-                Some(k) => {
-                    let piece = edits.take_down(k, world);
-                    draw.commands.entity(piece.root).despawn();
-                    crate::spawn::remember(&mut settings.history, Undo::Erased(piece.plan, piece.root));
-                    None
-                }
-                None => Some((crate::input::worded("Erase: {alt} a piece you've put up"), 2.0)),
-            };
+        Some(kind @ (Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend | Spawnable::Kit(_) | Spawnable::Blueprint)) => {
+            let whole = keys.pressed(crate::input::Action::Sprint);
+            settings.note = hand::used(edits, settings, kind, whole, world, current, built, draw, player).map(|said| (said, 2.0));
         }
         Some(Spawnable::Cut) => {
             settings.note = match bites::cutter(edits, settings, world, player) {
@@ -1520,13 +1587,16 @@ pub(crate) fn solidify(mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorl
 }
 
 /// What the tool picked would do, shown: a brush's ring on the ground
-/// where the crosshair is (while it can be used), a cut's ball; a piece's
-/// box where it would go, while the menu's open or it's being dragged to
-/// size (a cross, if it can't go there); the piece "Erase" would take down.
+/// where the crosshair is (while it can be used), a cut's ball; a piece
+/// where it would go, seen through ([`Ghost`]) and in its box, while the
+/// menu's open, the spawn tool's in hand or it's being dragged to size (red,
+/// if it can't go there), and a blueprint likewise; the pieces "Erase",
+/// "Move", "Paint" and "Mend" would be used on.
 pub(crate) fn show(
     mut gizmos: Gizmos,
+    keys: Keys,
     (game, player_settings, possession): (Res<GameState>, Res<PlayerSettings>, Res<Possession>),
-    mut settings: ResMut<SpawnSettings>,
+    (mut settings, mut ghost): (ResMut<SpawnSettings>, ResMut<Ghost>),
     edits: Res<Edits>,
     mut world: ResMut<CollisionWorld>,
     player: Res<Player>,
@@ -1536,10 +1606,14 @@ pub(crate) fn show(
     }
     let aiming = game.spawn_menu || crate::spawn::button_free(&game, &player_settings, &possession);
     let (good, bad) = (Color::srgb(0.35, 1.0, 0.45), Color::srgb(1.0, 0.35, 0.3));
+    let showing = game.spawn_menu || settings.pressed.is_some() || settings.picker.wielded && aiming;
+    let boxed = |place: &Place, more: f32| Transform { translation: place.middle, rotation: place.rot, scale: place.half * 2.0 + Vec3::splat(more) };
     match settings.chosen {
-        Spawnable::Addition(kind) if game.spawn_menu || settings.pressed.is_some() || settings.picker.wielded && aiming => match plan(kind, &settings, settings.pressed, &mut world, &player) {
-            Ok(plan) => {
-                gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 }, good);
+        Spawnable::Addition(kind) if showing => match planned(kind, &settings, settings.pressed, &edits, &mut world, &player) {
+            Ok((plan, why)) => {
+                gizmos.cube(boxed(&place_of(&plan), 0.0), if why.is_none() { good } else { bad });
+                ghost.shown = Some((Stand { at: plan.base, yaw: plan.yaw, tilt: plan.tilt }, why.is_none()));
+                ghost.of = Some(Of::Piece(Plan { base: Vec3::ZERO, yaw: 0.0, tilt: Quat::IDENTITY, ..plan }));
                 // (Being dragged out: how big it is by now.)
                 if settings.pressed.is_some() {
                     let size = if kind.has_length() { format!("{:.2} × {:.2} m", plan.size.x, plan.size.z) } else { format!("{:.2} m", plan.size.x) };
@@ -1551,10 +1625,34 @@ pub(crate) fn show(
                 gizmos.cross(Isometry3d::from_translation(point), 0.3, bad);
             }
         },
-        Spawnable::Erase if aiming => {
-            if let Some(piece) = pointed(&mut world, &player).and_then(|(_, tri)| edits.piece_of(&world, tri)) {
-                let plan = &piece.plan;
-                gizmos.cube(Transform { translation: plan.middle(), rotation: plan.rot(), scale: plan.half() * 2.0 + Vec3::splat(0.04) }, bad);
+        kind if hand::puts_up(kind, &settings) && (showing || aiming && kind == Spawnable::Move) => {
+            let Some(parts) = hand::drawn_up(kind, &settings, &edits) else { return };
+            let plans: Vec<Plan> = parts.iter().map(|p| p.plan).collect();
+            if let Some((stand, why)) = hand::stand(&plans, &settings, &edits, &mut world, &player) {
+                let (lo, hi) = bounds(&plans);
+                let rot = stand.tilt * Quat::from_rotation_y(stand.yaw);
+                let whole = Place { middle: stand.at + rot * ((lo + hi) * 0.5), rot, half: (hi - lo) * 0.5 };
+                gizmos.cube(boxed(&whole, 0.0), if why.is_none() { good } else { bad });
+                ghost.shown = Some((stand, why.is_none()));
+                let which = match kind {
+                    Spawnable::Move => edits.lifted,
+                    Spawnable::Blueprint => settings.copied,
+                    _ => 0,
+                };
+                ghost.of = Some(Of::Several(kind, settings.mat, which));
+            }
+        }
+        kind @ (Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend) if aiming => {
+            for k in edits.picked(&mut world, &player, keys.pressed(crate::input::Action::Sprint)) {
+                let piece = &edits.pieces[k];
+                let colour = match kind {
+                    Spawnable::Erase => bad,
+                    Spawnable::Mend if !piece.marred(&world) => continue,
+                    Spawnable::Mend => Color::srgb(0.4, 0.75, 1.0),
+                    Spawnable::Paint => Color::srgb(1.0, 0.85, 0.3),
+                    _ => good,
+                };
+                gizmos.cube(boxed(&place_of(&piece.plan), 0.04), colour);
             }
         }
         Spawnable::Cut if aiming => {
@@ -1709,6 +1807,15 @@ pub(crate) mod tests {
             self.w.resource::<SpawnSettings>().note.clone().map(|n| n.0)
         }
 
+        /// A piece put up as planned, whatever's in the way.
+        pub(crate) fn put_up(&mut self, plan: Plan) -> Entity {
+            use bevy::ecs::system::RunSystemOnce;
+            let put = move |mut edits: ResMut<Edits>, mut world: ResMut<CollisionWorld>, assets: Res<MazeAssets>, mut commands: Commands, mut meshes: ResMut<Assets<Mesh>>| put_up(&mut edits, plan, &mut world, &assets, &mut commands, &mut meshes);
+            let root = self.w.run_system_once(put).unwrap();
+            self.frames(2);
+            root
+        }
+
         /// Z: the last thing done taken back (as the spawn menu's own
         /// system hands it on).
         pub(crate) fn take_back(&mut self) {
@@ -1774,7 +1881,7 @@ pub(crate) mod tests {
             (-6..=6).flat_map(|i| (-6..=6).map(move |j| (at.x + (i as f32 + 0.13) * reach / 6.0, at.z + (j as f32 - 0.21) * reach / 6.0))).collect()
         }
 
-        fn census(&self) -> (usize, usize, usize, usize) {
+        pub(crate) fn census(&self) -> (usize, usize, usize, usize) {
             self.w.resource::<Edits>().census()
         }
 
@@ -1825,13 +1932,14 @@ pub(crate) mod tests {
         // (east); and the same with "drag to size" on, let go where it went
         // down.
         let player = looking(0.0);
-        let block = plan(Addition::Block, &s, None, &mut world, &player).expect("room there");
+        let plan = |s: &SpawnSettings, kind: Addition, from: Option<(Vec3, Vec3)>, world: &mut CollisionWorld, player: &Player| planned(kind, s, from, &Edits::default(), world, player).and_then(|(plan, why)| why.map_or(Ok(plan), Err));
+        let block = plan(&s, Addition::Block, None, &mut world, &player).expect("room there");
         assert!(block.middle().x > 21.0 && block.middle().z.abs() < 1e-3 && (block.middle().y - 0.5).abs() < 1e-3, "{}", block.middle());
         assert!((block.rot() * Vec3::NEG_Z).distance(Vec3::X) < 1e-4, "{}", block.rot() * Vec3::NEG_Z);
-        let clicked = plan(Addition::Block, &s, Some(player.sight()), &mut world, &player).expect("room there");
+        let clicked = plan(&s, Addition::Block, Some(player.sight()), &mut world, &player).expect("room there");
         assert!(clicked.middle().distance(block.middle()) < 1e-3 && (clicked.rot() * Vec3::NEG_Z).distance(Vec3::X) < 1e-4);
         // Dragged on from there to the floor seen straight: not.
-        assert_eq!(plan(Addition::Wall, &s, Some(player.sight()), &mut world, &looking(0.8)).err(), Some("Can't drag through a warp"));
+        assert_eq!(plan(&s, Addition::Wall, Some(player.sight()), &mut world, &looking(0.8)).err(), Some("Can't drag through a warp"));
         // And the ground under the crosshair, through it, is the far side's.
         let (at, _) = pointed(&mut world, &player).expect("the floor over there");
         assert!(at.x > 21.0 && at.y.abs() < 1e-3 && at.z.abs() < 1e-3, "{at}");

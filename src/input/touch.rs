@@ -86,6 +86,8 @@ pub struct Scene {
     pub seated: bool,
     /// The gravity gun's in hand.
     pub gravity: bool,
+    /// A building tool's in the spawn tool's.
+    pub building: bool,
     pub drawer: bool,
 }
 
@@ -108,7 +110,7 @@ pub fn shown(controls: &Controls, devices: &Devices, touching: &Touching) -> boo
 /// Buttons that stay on once touched, until touched again. (Crouch only on
 /// foot: flying or in a helicopter it's the way down, held.)
 fn latches(action: Action, walking: bool) -> bool {
-    matches!(action, Action::Aim | Action::Walk | Action::Turn) || (action == Action::Crouch && walking)
+    matches!(action, Action::Aim | Action::Walk | Action::Turn | Action::Sprint) || (action == Action::Crouch && walking)
 }
 
 /// The drawer's buttons: what's of use here first.
@@ -119,6 +121,11 @@ fn drawer(scene: &Scene) -> Vec<Action> {
     }
     if scene.gravity {
         all.extend([Action::Freeze, Action::Turn, Action::Square, Action::Nearer, Action::Further]);
+    }
+    if scene.building {
+        all.extend([Action::BuildTurn, Action::BuildHigher, Action::BuildLower, Action::BuildCopy, Action::BuildGrid, Action::Sprint, Action::Undo]);
+        all.extend([Action::Fly, Action::View, Action::Flashlight, Action::Glider, Action::Walk, Action::Drop, Action::Possess]);
+        return all;
     }
     all.extend([Action::Fly, Action::View, Action::Flashlight, Action::Glider, Action::Walk, Action::Drop, Action::Undo, Action::Possess]);
     all.extend([Action::FreeCam, Action::Noclip, Action::Path, Action::Trail, Action::Pause, Action::Models, Action::NewWorld, Action::Help]);
@@ -181,7 +188,7 @@ pub(crate) fn fingers(
     mut devices: ResMut<Devices>,
     mut touching: ResMut<Touching>,
     mut game: ResMut<GameState>,
-    (player, settings): (Option<Res<Player>>, Option<Res<crate::PlayerSettings>>),
+    (player, settings, spawn): (Option<Res<Player>>, Option<Res<crate::PlayerSettings>>, Option<Res<crate::spawn::SpawnSettings>>),
 ) {
     // (As big as egui has the screen: there's no window in a scripted run.
     // On one of egui's windows: as the last frame laid them out.)
@@ -190,7 +197,8 @@ pub(crate) fn fingers(
     let window = |at: Vec2| ctx.as_ref().is_some_and(|c| c.layer_id_at(egui::pos2(at.x, at.y)).is_some_and(|l| l.order != egui::Order::Background));
     let (seated, walking) = player.as_ref().map_or((false, true), |p| (p.seat.is_some(), p.seat.is_none() && p.mode == MoveMode::Walk));
     let gravity = settings.is_some_and(|s| s.weapon == crate::combat::Weapon::Gravity);
-    let scene = Scene { aiming: game.aiming(), seated, gravity, drawer: touching.drawer() };
+    let building = spawn.is_some_and(|s| s.steered);
+    let scene = Scene { aiming: game.aiming(), seated, gravity, building, drawer: touching.drawer() };
     touching.read(touches.as_deref(), size, (scene, walking), &controls, &mut devices, &mut game, window);
 }
 
@@ -228,7 +236,7 @@ impl Touching {
         t.buttons = layout(size, unit, &scene);
         let ring = RING * unit / UNIT;
         t.ring = ring;
-        t.latched.retain(|a| latches(*a, walking));
+        t.latched.retain(|a| latches(*a, walking) && (*a != Action::Sprint || scene.building));
         let mut want: HashSet<Action> = HashSet::default();
         if let Some(touches) = touches {
             for touch in touches.iter_just_pressed() {

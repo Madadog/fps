@@ -118,7 +118,9 @@
 //!   box:9:stone:fixed:as=wall); any piece of the world (block, wall, floor,
 //!   slope, stairs, pillar, arch, fence, as big as span, thick and lift
 //!   say, of what an extra names, else mat's; across the view, or along it
-//!   with the extra `side`, e.g. wall:9@-4:brick:side) and anything built
+//!   with the extra `side`, e.g. wall:9@-4:brick:side); any blueprint
+//!   (hut, bunker, watchtower, stair_tower, footbridge, gatehouse, fort, its
+//!   front this way, of what an extra names, e.g. fort:30:stone); and anything built
 //!   of props (tower, brick_wall, pyramid, dominoes..., as swide, shigh,
 //!   sblock and smany have it; its name is its first piece's); extras:
 //!   as=NAME (a name for it),
@@ -162,8 +164,12 @@
 //!   plank_bridge: a name's spaces as underscores, or left out): swide and
 //!   shigh (blocks or bricks across and up), sblock (m, how big each is),
 //!   smany (dominoes, a heap's crates), deck (m, a bridge's width); the
-//!   pieces of the world (spawn=block, wall, floor, slope, stairs, pillar,
-//!   arch, fence; erase takes one down): mat (stone|brick|concrete|planks|
+//!   pieces of the world (spawn=block, wall, door_wall, window_wall,
+//!   battlement, floor, roof, slope, stairs, pillar,
+//!   arch, fence; erase takes one down, move, paint and mend do that to one,
+//!   hut, fort... put up a blueprint; weapon=spawn shows it before it's
+//!   put up): magnet (0|1: drawn to those that are up, as it is unless it's
+//!   turned off), turned (degrees round from square to the view), mat (stone|brick|concrete|planks|
 //!   plaster|tiles|parquet|glass), span (x,y,z: across, up, away), thick
 //!   and lift (m), snap (0|1: on the grid; the room tools' too), drag
 //!   (0|1: dragged to size, as it is unless it's turned off: a piece or
@@ -248,7 +254,7 @@
 //!   aside = open beside the world, as after a click on it: the mouse aims),
 //!   tab (a page of the menu by the start of its name: world, player,
 //!   mobility, weapons, creatures, vehicles, physics, camera, sky, effects,
-//!   controls; settings is player; all: a page every 20 frames from frame
+//!   controls, destruction; settings is player; all: a page every 20 frames from frame
 //!   80, in that order), page (a page of the spawn menu by the start of its
 //!   name: creatures, wildlife, vehicles, weapons, supplies, props (or
 //!   physics), joints, tools; all: one every 20 frames from frame 80;
@@ -1557,6 +1563,12 @@ fn apply_preset(
     if let Some(n) = shot.num("snap") {
         spawn.snap = n != 0.0;
     }
+    if let Some(n) = shot.num("magnet") {
+        spawn.magnet = n != 0.0;
+    }
+    if let Some(n) = shot.num("turned") {
+        spawn.turn = n.to_radians();
+    }
     if let Some(n) = shot.num("drag") {
         spawn.drag = n != 0.0;
     }
@@ -2361,6 +2373,18 @@ fn shoot(
                     let plan = Plan { kind: piece, mat, size: spawn.span, thick: spawn.thick, base: pos, yaw, tilt: Quat::IDENTITY };
                     let e = crate::edit::put_up(&mut edits, plan, &mut world, assets, &mut commands, &mut meshes);
                     name(&mut shot, e);
+                    continue;
+                }
+                // A blueprint, its front to the player, of the menu's stuff
+                // or what an extra names.
+                if let (Some(kit), Some(assets)) = (crate::procedural::kits::Kit::ALL.into_iter().find(|k| plain(k.name()) == plain(kind)), &world_assets) {
+                    use crate::procedural::additions::{MATS, mat_name};
+                    let mat = words.find_map(|w| MATS.into_iter().find(|m| mat_name(*m).eq_ignore_ascii_case(w))).unwrap_or(spawn.mat);
+                    pos.y = ground(&mut world, pos).unwrap_or(feet) + spawn.lift;
+                    for plan in crate::procedural::kits::placed(&kit.plans(mat), pos, player.yaw, Quat::IDENTITY) {
+                        let e = crate::edit::put_up(&mut edits, plan, &mut world, assets, &mut commands, &mut meshes);
+                        name(&mut shot, e);
+                    }
                     continue;
                 }
                 if let Some(structure) = crate::spawn::Structure::ALL.into_iter().find(|s| plain(s.name()) == plain(kind)) {

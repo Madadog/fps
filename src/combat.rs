@@ -691,14 +691,16 @@ fn reset(mut combat: ResMut<Combat>, mut arsenal: ResMut<Arsenal>, settings: Res
 /// The scroll wheel goes through the weapons: down to the next, up to the
 /// one before; the number keys pick one. Not while riding a javelin (it's
 /// in hand), nor while the gravity gun holds something (the wheel moves
-/// that nearer and further).
+/// that nearer and further) or a building tool's in hand that the wheel is
+/// for ([`crate::edit::hand::wheeled`]: whatever else goes through them
+/// still does).
 #[allow(clippy::too_many_arguments)]
 fn switch_weapon(
     time: Res<Time>,
     keys: Keys,
     game: Res<GameState>,
     player: Res<Player>,
-    grip: Res<Grip>,
+    (grip, spawn): (Res<Grip>, Option<Res<crate::spawn::SpawnSettings>>),
     mut settings: ResMut<PlayerSettings>,
     mut combat: ResMut<Combat>,
     mut arsenal: ResMut<Arsenal>,
@@ -719,7 +721,8 @@ fn switch_weapon(
     let armed = player.seat.is_some_and(|s| s.armed);
     if game.aiming() && player.sling.is_none() && !player.limp && !player.dead && !armed {
         if !grip.holding() {
-            *wheel += keys.steps(Action::Next, Action::Previous);
+            let building = spawn.is_some_and(|s| s.steered && crate::edit::hand::wheeled(s.chosen, &s));
+            *wheel += keys.steps_but(Action::Next, Action::Previous, if building { &[Action::BuildHigher, Action::BuildLower] } else { &[] });
         }
         let steps = wheel.trunc();
         if steps != 0.0 {

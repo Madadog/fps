@@ -462,6 +462,31 @@ pub(super) fn in_hand(ctx: &egui::Context, s: &SpawnSettings, pictures: &Picture
         _ => kind.name().to_string(),
     };
     let what = if s.count > 1 && !kind.tool() && !kind.single() { format!("{what} ×{}", s.count) } else { what };
+    // (A building tool: how big what it's to put up is, how high and how
+    // far round; and what turns and raises it.)
+    use crate::edit::hand;
+    let state = if s.steered { hand::state(kind, s) } else { None };
+    let what = if let Some(state) = state { format!("{what} · {state}") } else { what };
+    let mut worked: Vec<String> = Vec::new();
+    if s.steered {
+        let (fast, turn, grid, copy) = (named.key(Action::Sprint), named.key(Action::BuildTurn), named.key(Action::BuildGrid), named.key(Action::BuildCopy));
+        if let Some((plain, with)) = hand::wheel_does(kind, s) {
+            let (up, down) = (named.key(Action::BuildHigher), named.key(Action::BuildLower));
+            // (On the wheel, both ways: just that.)
+            let on = if (up.as_str(), down.as_str()) == ("wheel up", "wheel down") { "wheel".to_string() } else { format!("{up} / {down}") };
+            worked.push(format!("{on} {plain}"));
+            worked.extend(with.map(|with| format!("{fast}: {with}")));
+        }
+        if hand::puts_up(kind, s) {
+            worked.push(format!("{turn} turn"));
+            worked.push(format!("{grid} magnet / grid"));
+        } else if matches!(kind, Spawnable::Erase | Spawnable::Move | Spawnable::Paint | Spawnable::Mend) {
+            worked.push(format!("{fast}: all that's joined"));
+        }
+        if matches!(crate::spawn::SpawnPage::of(kind), crate::spawn::SpawnPage::Building | crate::spawn::SpawnPage::Blueprints) {
+            worked.push(format!("{copy} copy ({fast}: all)"));
+        }
+    }
     egui::Area::new(egui::Id::new("spawn_tool")).anchor(egui::Align2::CENTER_BOTTOM, [0.0, -14.0]).interactable(false).order(egui::Order::Background).show(ctx, |ui| {
         panel_frame().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -473,6 +498,9 @@ pub(super) fn in_hand(ctx: &egui::Context, s: &SpawnSettings, pictures: &Picture
                     ui.add(egui::Label::new(egui::RichText::new(what).strong().color(egui::Color32::from_rgb(255, 215, 119))).extend());
                     let keys = format!("{does} · {alt} menu · {undo} undo");
                     ui.add(egui::Label::new(egui::RichText::new(keys).small().color(egui::Color32::from_gray(200))).extend());
+                    if !worked.is_empty() {
+                        ui.add(egui::Label::new(egui::RichText::new(worked.join(" · ")).small().color(egui::Color32::from_gray(200))).extend());
+                    }
                 });
             });
         });
