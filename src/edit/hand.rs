@@ -1082,4 +1082,36 @@ mod tests {
         // Rubbish in the file's nothing.
         assert!(Library::read("nonsense\n[]\nWall Brick 1\n[x]\nWall Brick NaN 1 1 1 1 1 1 1\n").is_empty());
     }
+
+    /// How long it takes each frame to say where a fort in hand would go,
+    /// and what's joined to the piece the crosshair's on, by a town of
+    /// forts (as this is built). `cargo test -- --ignored --nocapture
+    /// how_long_a_fort_in_hand`
+    #[test]
+    #[ignore = "a measurement"]
+    fn how_long_a_fort_in_hand_takes() {
+        let (_, settings) = &grounds()[1];
+        let mut site = site(settings);
+        let at = site.aim();
+        let fort = kits::Kit::Fort.plans(Mat::Stone);
+        let (lo, hi) = kits::bounds(&fort);
+        for k in 0..9 {
+            let foot = at + Vec3::new((k % 3) as f32 * (hi.x - lo.x), 0.0, -((k / 3) as f32) * (hi.z - lo.z) - (hi.z - lo.z));
+            kits::placed(&fort, foot, 0.0, Quat::IDENTITY).into_iter().for_each(|plan| drop(site.put_up(plan)));
+        }
+        let first = plans(&site)[0];
+        let eye = site.w.resource::<Player>().eye();
+        look(&mut site, eye, place_of(&first).middle);
+        site.w.run_system_once(move |settings: Res<SpawnSettings>, edits: Res<Edits>, mut world: ResMut<CollisionWorld>, player: Res<Player>| {
+            let each = |n: u32, f: &mut dyn FnMut()| {
+                let start = std::time::Instant::now();
+                (0..n).for_each(|_| f());
+                start.elapsed().as_secs_f32() * 1000.0 / n as f32
+            };
+            let held = each(200, &mut || assert!(stand(&fort, &settings, &edits, &mut world, &player).is_some()));
+            let mut found = 0;
+            let joined = each(200, &mut || found = edits.picked(&mut world, &player, true).len());
+            println!("{} pieces up: {held:.3} ms a frame with one of {} in hand, {joined:.3} ms to find the {found} joined", edits.pieces.len(), fort.len());
+        }).unwrap();
+    }
 }
