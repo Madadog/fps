@@ -497,7 +497,7 @@ fn mend(edits: &mut Edits, stroke: &mut Stroke, bite: &Bite, (soft, only): (Soft
     const HAIR: Vec3 = Vec3::splat(0.02);
     let near = soft_about(world, soft, bite.lo - HAIR, bite.hi + HAIR);
     let near: Vec<(u32, u32)> = near.into_iter().filter(|t| only.is_none_or(|only| only == t.1)).collect();
-    let tris: Vec<([Vec3; 3], (u32, Option<[f32; 4]>))> = near.iter().map(|(i, tag)| (world.tri(*i), (*tag, edits.raw.get(i).map(|r| r.color)))).collect();
+    let tris: Vec<([Vec3; 3], _)> = near.iter().map(|(i, tag)| (world.tri(*i), (*tag, edits.raw.get(i).map(|r| r.color)))).collect();
     let (lo, hi) = (bite.lo - HAIR * 0.5, bite.hi + HAIR * 0.5);
     for (members, parts) in carve::mend(&tris, |p| p.cmpgt(lo).all() && p.cmplt(hi).all()) {
         for (k, m) in members.iter().enumerate() {

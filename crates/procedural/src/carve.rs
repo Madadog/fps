@@ -1306,7 +1306,7 @@ mod tests {
         let mut world = Loose(left.iter().chain(&beam).chain(&ground).copied().collect());
         let lots = adrift(&mut world, &round, at, 14.0, 500);
         assert_eq!(lots.len(), 1, "one lot's adrift");
-        let high = lots[0].iter().map(|i| world.0[*i as usize]).flatten().fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
+        let high = lots[0].iter().flat_map(|i| world.0[*i as usize]).fold((f32::MAX, f32::MIN), |(lo, hi), p| (lo.min(p.y), hi.max(p.y)));
         assert!(high.0 > 1.5 && high.1 > 3.1, "the top of the post, and the beam on it: {high:?}");
         // With a post under the beam's end, nothing falls.
         world.0.extend(block(Vec3::new(1.7, 0.0, -0.1), Vec3::new(1.9, 3.0, 0.1)));

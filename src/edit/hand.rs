@@ -276,6 +276,7 @@ pub(super) fn drawn_up(kind: Spawnable, s: &SpawnSettings, edits: &Edits) -> Opt
 }
 
 /// `parts` put down at `stand`: what draws each.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn put_down(edits: &mut Edits, parts: &[Kept], stand: Stand, world: &mut CollisionWorld, current: &mut CurrentWorld, assets: &MazeAssets, commands: &mut Commands, meshes: &mut Assets<Mesh>) -> Vec<Entity> {
     let plans: Vec<Plan> = parts.iter().map(|p| p.plan).collect();
     let up = kits::placed(&plans, stand.at, stand.yaw, stand.tilt);
@@ -678,7 +679,7 @@ impl Library {
             None => self.kept.push((name.clone(), plans)),
         }
         self.kept.sort_by_key(|k| k.0.to_lowercase());
-        self.save().map_or(format!("Kept “{name}”"), |why| why)
+        self.save().unwrap_or(format!("Kept “{name}”"))
     }
 
     pub fn drop(&mut self, k: usize) {
@@ -713,10 +714,14 @@ pub(crate) struct Ghost {
     /// What it's to be made of: a piece as it would be at the origin; or
     /// which blueprint it is, of what, and the how manyth thing moved.
     pub(super) of: Option<Of>,
-    made: Option<(Of, Entity, Vec<(Entity, Mat)>, bool)>,
+    made: Option<Made>,
     looks: HashMap<usize, Handle<StandardMaterial>>,
     bad: Option<Handle<StandardMaterial>>,
 }
+
+/// A ghost as it was made: of what, its root, what draws each stuff it's of
+/// under that, and whether it could go where it was then.
+type Made = (Of, Entity, Vec<(Entity, Mat)>, bool);
 
 #[derive(Clone, PartialEq)]
 pub(super) enum Of {
@@ -1097,7 +1102,7 @@ mod tests {
         let (lo, hi) = kits::bounds(&fort);
         for k in 0..9 {
             let foot = at + Vec3::new((k % 3) as f32 * (hi.x - lo.x), 0.0, -((k / 3) as f32) * (hi.z - lo.z) - (hi.z - lo.z));
-            kits::placed(&fort, foot, 0.0, Quat::IDENTITY).into_iter().for_each(|plan| drop(site.put_up(plan)));
+            kits::placed(&fort, foot, 0.0, Quat::IDENTITY).into_iter().for_each(|plan| _ = site.put_up(plan));
         }
         let first = plans(&site)[0];
         let eye = site.w.resource::<Player>().eye();

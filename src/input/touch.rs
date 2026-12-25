@@ -181,6 +181,7 @@ fn stick_zone(at: Vec2, size: Vec2) -> bool {
 
 /// The fingers on the screen, as buttons held, the stick pushed and the
 /// view turned ([`Devices`]).
+#[allow(clippy::type_complexity)]
 pub(crate) fn fingers(
     touches: Option<Res<Touches>>,
     mut contexts: EguiContexts,

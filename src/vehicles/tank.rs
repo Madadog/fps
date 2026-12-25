@@ -264,7 +264,7 @@ fn collar(s: &mut Shape, outline: &[Vec2], at: Vec3, r: f32, up: f32, color: Col
             let (p, q) = (outline[k], outline[(k + 1) % outline.len()]);
             let out = (q - p).perp().normalize_or_zero();
             let (off, along) = (out.dot(p), out.dot(d));
-            (off * along > 1e-6).then(|| off / along)
+            (off * along > 1e-6).then_some(off / along)
         });
         d * reach.fold(f32::INFINITY, f32::min)
     };

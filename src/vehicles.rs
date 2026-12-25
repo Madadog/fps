@@ -2624,7 +2624,7 @@ impl Vehicle {
         if tracked {
             let run = [0, 1].map(|side| {
                 let (sum, n) = rolling.iter().filter(|(k, _)| k % 2 == side).fold((0.0, 0), |(sum, n), (_, rate)| (sum + rate, n + 1));
-                (n > 0).then(|| sum / n as f32)
+                (n > 0).then_some(sum / n as f32)
             });
             rolling = (0..n_wheels).filter_map(|k| run[k % 2].map(|rate| (k, rate))).collect();
         }
@@ -7386,16 +7386,14 @@ fn gunnery(
         // laid over it'd only stand up in front of what's looked at); its
         // turret turned the short way round to it.
         let mut shell = Vec3::ZERO;
-        if tank {
-            if let Some(t) = target {
-                let hinge = pos + rot * ride.v.on(Role::Tower, TRUNNION);
-                let fall = if sky { Vec3::ZERO } else { crate::effects::pulled(&world.pull, hinge, crate::explosives::CANNON.1) };
-                shell = tank::over(hinge, t, fall);
-                let want = tank::lay(&ride.v, shell);
-                let aim = &mut ride.v.aim;
-                let (turn, raise) = (LAYING.2 * dt, LAYING.3 * dt);
-                *aim = Vec2::new(wrap(aim.x + wrap(want.x - aim.x).clamp(-turn, turn)), toward(aim.y, want.y, raise));
-            }
+        if let Some(t) = target.filter(|_| tank) {
+            let hinge = pos + rot * ride.v.on(Role::Tower, TRUNNION);
+            let fall = if sky { Vec3::ZERO } else { crate::effects::pulled(&world.pull, hinge, crate::explosives::CANNON.1) };
+            shell = tank::over(hinge, t, fall);
+            let want = tank::lay(&ride.v, shell);
+            let aim = &mut ride.v.aim;
+            let (turn, raise) = (LAYING.2 * dt, LAYING.3 * dt);
+            *aim = Vec2::new(wrap(aim.x + wrap(want.x - aim.x).clamp(-turn, turn)), toward(aim.y, want.y, raise));
         }
         let want = target.map_or(Vec2::ZERO, |t| {
             let d = rot.inverse() * (t - pos) - (TURRETS[0] + TURRETS[1]) * 0.5;
